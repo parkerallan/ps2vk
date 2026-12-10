@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math3d.h>
 
 #include "ps2vk.h"
 
@@ -85,7 +86,7 @@ typedef struct {
 
 /* The uniform blocks, laid out as the shader declares them (std140). */
 typedef struct {
-    float viewProj[16];
+    MATRIX viewProj;
 } Camera;
 
 typedef struct {
@@ -95,7 +96,7 @@ typedef struct {
 
 /* The push constant block. */
 typedef struct {
-    float model[16];
+    MATRIX model;
     float material[4];
 } Push;
 
@@ -153,45 +154,6 @@ static void build_sphere(Vertex *v, uint16_t *idx)
 }
 
 /* Column-major 4x4 matrices: m[col * 4 + row]. */
-static void mat_identity(float *m)
-{
-    memset(m, 0, 16 * sizeof(float));
-    m[0] = m[5] = m[10] = m[15] = 1.0f;
-}
-
-static void mat_mul(float *out, const float *a, const float *b)
-{
-    float r[16];
-    for (int c = 0; c < 4; c++)
-        for (int rw = 0; rw < 4; rw++) {
-            float s = 0.0f;
-            for (int k = 0; k < 4; k++)
-                s += a[k * 4 + rw] * b[c * 4 + k];
-            r[c * 4 + rw] = s;
-        }
-    memcpy(out, r, sizeof(r));
-}
-
-static void mat_rotate_y(float *m, float angle)
-{
-    mat_identity(m);
-    m[0] = cosf(angle);  m[8]  = sinf(angle);
-    m[2] = -sinf(angle); m[10] = cosf(angle);
-}
-
-static void mat_rotate_x(float *m, float angle)
-{
-    mat_identity(m);
-    m[5] = cosf(angle); m[9]  = -sinf(angle);
-    m[6] = sinf(angle); m[10] = cosf(angle);
-}
-
-static void mat_translate(float *m, float x, float y, float z)
-{
-    mat_identity(m);
-    m[12] = x; m[13] = y; m[14] = z;
-}
-
 /* Vulkan clip space: y points down, depth 0 (near) to 1 (far). */
 static void mat_perspective(float *m, float fovY, float aspect, float near, float far)
 {
@@ -236,7 +198,8 @@ int main(void)
     Light *light;
     static Vertex vertices[VERTEX_COUNT];
     static uint16_t indices[INDEX_COUNT];
-    float proj[16], view[16];
+    MATRIX proj, view;
+    VECTOR back = { 0.0f, 0.0f, -3.5f, 1.0f };
 
     build_sphere(vertices, indices);
 
@@ -352,8 +315,9 @@ int main(void)
     CHECK(pvkMapMemory(device, cameraMemory, 0, sizeof(Camera), &mapped));
     camera = mapped;
     mat_perspective(proj, 60.0f * 3.14159265f / 180.0f, 4.0f / 3.0f, 0.5f, 10.0f); /* the display is 4:3 */
-    mat_translate(view, 0.0f, 0.0f, -3.5f);
-    mat_mul(camera->viewProj, proj, view);
+    matrix_unit(view);
+    matrix_translate(view, view, back);
+    matrix_multiply(camera->viewProj, view, proj);
     pvkUnmapMemory(device, cameraMemory);
 
     PvkBufferCreateInfo lightInfo = { .size = sizeof(Light) };
@@ -535,12 +499,12 @@ int main(void)
 
     for (unsigned frame = 0;; frame++) {
         uint32_t imageIndex;
-        float ry[16], rx[16], orbit;
+        VECTOR spin = { 0.4f, (float)frame * 0.01f, 0.0f, 0.0f };
+        float orbit;
         Push push = { .material = { 0.9f, 0.5f, 0.3f, 1.0f } };
 
-        mat_rotate_y(ry, (float)frame * 0.01f);
-        mat_rotate_x(rx, 0.4f);
-        mat_mul(push.model, rx, ry);   /* spin about y, tilted towards the camera */
+        matrix_unit(push.model);
+        matrix_rotate(push.model, push.model, spin);   /* spin about y, tilted towards the camera */
 
         /* The light circles the sphere once every 600 frames, a little above it. */
         orbit = (float)frame * 2.0f * 3.14159265f / 600.0f;

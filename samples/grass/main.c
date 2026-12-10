@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math3d.h>
 
 #include "ps2vk.h"
 
@@ -75,38 +76,6 @@ static uint32_t memory_type(PvkPhysicalDevice physicalDevice, uint32_t typeBits,
     return 0;
 }
 
-static void mat_identity(float *m)
-{
-    memset(m, 0, 16 * sizeof(float));
-    m[0] = m[5] = m[10] = m[15] = 1.0f;
-}
-
-static void mat_mul(float *out, const float *a, const float *b)
-{
-    float r[16];
-    for (int c = 0; c < 4; c++)
-        for (int rw = 0; rw < 4; rw++) {
-            float s = 0.0f;
-            for (int k = 0; k < 4; k++)
-                s += a[k * 4 + rw] * b[c * 4 + k];
-            r[c * 4 + rw] = s;
-        }
-    memcpy(out, r, sizeof(r));
-}
-
-static void mat_rotate_x(float *m, float angle)
-{
-    mat_identity(m);
-    m[5] = cosf(angle); m[9]  = -sinf(angle);
-    m[6] = sinf(angle); m[10] = cosf(angle);
-}
-
-static void mat_translate(float *m, float x, float y, float z)
-{
-    mat_identity(m);
-    m[12] = x; m[13] = y; m[14] = z;
-}
-
 /* Vulkan clip space: y points down, depth 0 (near) to 1 (far). */
 static void mat_perspective(float *m, float fovY, float aspect, float near, float far)
 {
@@ -137,7 +106,7 @@ static float random01(void)
 #define FARTHEST   45.0f
 
 typedef struct Push {
-    float viewProj[16];
+    MATRIX viewProj;
     float wind[4]; /* time, gust strength, direction x, direction z */
 } Push;
 
@@ -189,7 +158,9 @@ int main(void)
     PvkFence fence;
     PvkSemaphore imageAvailable, renderDone;
     Push push;
-    float proj[16], view[16], tilt[16], move[16];
+    MATRIX proj, view;
+    VECTOR tilt = { PITCH, 0.0f, 0.0f, 0.0f };
+    VECTOR move = { 0.0f, -EYE_HEIGHT, -EYE_Z, 1.0f };
     float *blades;
     void *mapped;
 
@@ -244,10 +215,10 @@ int main(void)
 
     /* The camera, and where it sees the horizon: the direction (0, 0, -1) in clip space. */
     mat_perspective(proj, FOV_Y, ASPECT, 0.5f, 60.0f);
-    mat_rotate_x(tilt, PITCH);
-    mat_translate(move, 0.0f, -EYE_HEIGHT, -EYE_Z);
-    mat_mul(view, tilt, move);
-    mat_mul(push.viewProj, proj, view);
+    matrix_unit(view);
+    matrix_translate(view, view, move);
+    matrix_rotate(view, view, tilt);
+    matrix_multiply(push.viewProj, view, proj);
     float horizon = -tanf(PITCH) / tanf(FOV_Y * 0.5f);
 
     /* The field: one vec4 per blade, the only grass data the application ever writes. Blades

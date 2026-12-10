@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math3d.h>
 
 #include "ps2vk.h"
 
@@ -117,45 +118,6 @@ static void build_cube(Vertex *v, uint16_t *idx)
 }
 
 /* Column-major 4x4 matrices: m[col * 4 + row]. */
-static void mat_identity(float *m)
-{
-    memset(m, 0, 16 * sizeof(float));
-    m[0] = m[5] = m[10] = m[15] = 1.0f;
-}
-
-static void mat_mul(float *out, const float *a, const float *b)
-{
-    float r[16];
-    for (int c = 0; c < 4; c++)
-        for (int rw = 0; rw < 4; rw++) {
-            float s = 0.0f;
-            for (int k = 0; k < 4; k++)
-                s += a[k * 4 + rw] * b[c * 4 + k];
-            r[c * 4 + rw] = s;
-        }
-    memcpy(out, r, sizeof(r));
-}
-
-static void mat_rotate_y(float *m, float angle)
-{
-    mat_identity(m);
-    m[0] = cosf(angle);  m[8]  = sinf(angle);
-    m[2] = -sinf(angle); m[10] = cosf(angle);
-}
-
-static void mat_rotate_x(float *m, float angle)
-{
-    mat_identity(m);
-    m[5] = cosf(angle); m[9]  = -sinf(angle);
-    m[6] = sinf(angle); m[10] = cosf(angle);
-}
-
-static void mat_translate(float *m, float x, float y, float z)
-{
-    mat_identity(m);
-    m[12] = x; m[13] = y; m[14] = z;
-}
-
 /* Vulkan clip space: y points down, depth 0 (near) to 1 (far). */
 static void mat_perspective(float *m, float fovY, float aspect, float near, float far)
 {
@@ -169,16 +131,15 @@ static void mat_perspective(float *m, float fovY, float aspect, float near, floa
 }
 
 /* projection * translate(0, 0, z) * rotate_x(rx) * rotate_y(ry). */
-static void cube_mvp(float *mvp, const float *proj, float ry, float rx, float z)
+static void cube_mvp(float *mvp, float *proj, float ry, float rx, float z)
 {
-    float a[16], b[16];
+    VECTOR spin = { rx, ry, 0.0f, 0.0f };
+    VECTOR move = { 0.0f, 0.0f, z, 1.0f };
 
-    mat_rotate_y(a, ry);
-    mat_rotate_x(b, rx);
-    mat_mul(mvp, b, a);
-    mat_translate(a, 0.0f, 0.0f, z);
-    mat_mul(mvp, a, mvp);
-    mat_mul(mvp, proj, mvp);
+    matrix_unit(mvp);
+    matrix_rotate(mvp, mvp, spin);
+    matrix_translate(mvp, mvp, move);
+    matrix_multiply(mvp, mvp, proj);
 }
 
 int main(void)
@@ -209,7 +170,7 @@ int main(void)
     void *mapped;
     static Vertex vertices[24];
     static uint16_t indices[36];
-    float innerProj[16], outerProj[16];
+    MATRIX innerProj, outerProj;
 
     build_cube(vertices, indices);
 
@@ -407,7 +368,7 @@ int main(void)
 
     for (unsigned frame = 0;; frame++) {
         uint32_t imageIndex;
-        float innerMvp[16], outerMvp[16];
+        MATRIX innerMvp, outerMvp;
 
         cube_mvp(innerMvp, innerProj, (float)frame * 0.05f, (float)frame * 0.031f, -3.2f);
         cube_mvp(outerMvp, outerProj, (float)frame * 0.01f, 0.5f + sinf((float)frame * 0.007f) * 0.4f, -4.0f);

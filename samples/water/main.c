@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math3d.h>
 
 #include "ps2vk.h"
 
@@ -110,38 +111,6 @@ static PvkResult make_buffer(PvkPhysicalDevice physicalDevice, PvkDevice device,
 }
 
 /* Column-major 4x4 matrices: m[col * 4 + row]. */
-static void mat_identity(float *m)
-{
-    memset(m, 0, 16 * sizeof(float));
-    m[0] = m[5] = m[10] = m[15] = 1.0f;
-}
-
-static void mat_mul(float *out, const float *a, const float *b)
-{
-    float r[16];
-    for (int c = 0; c < 4; c++)
-        for (int rw = 0; rw < 4; rw++) {
-            float s = 0.0f;
-            for (int k = 0; k < 4; k++)
-                s += a[k * 4 + rw] * b[c * 4 + k];
-            r[c * 4 + rw] = s;
-        }
-    memcpy(out, r, sizeof(r));
-}
-
-static void mat_rotate_x(float *m, float angle)
-{
-    mat_identity(m);
-    m[5] = cosf(angle); m[9]  = -sinf(angle);
-    m[6] = sinf(angle); m[10] = cosf(angle);
-}
-
-static void mat_translate(float *m, float x, float y, float z)
-{
-    mat_identity(m);
-    m[12] = x; m[13] = y; m[14] = z;
-}
-
 /* Vulkan clip space: y points down, depth 0 (near) to 1 (far). */
 static void mat_perspective(float *m, float fovY, float aspect, float near, float far)
 {
@@ -173,7 +142,7 @@ static void build_sky(uint32_t *texels)
 /* The push constants: the compute shader's drop, then the vertex shader's matrix. */
 typedef struct {
     float drop[4]; /* x, y: the cell; z: strength, 0 for no drop; w: 1 / radius^2 */
-    float mvp[16];
+    MATRIX mvp;
 } Push;
 
 int main(void)
@@ -190,7 +159,8 @@ int main(void)
     PvkSampler skySampler;
     PvkBuffer heights[2], surface, grid, indexBuffer, skyTexels, moonGrid, moonSurface;
     uint32_t *skyData;
-    float *mapped[2], *surfaceData, *gridData, *moonGridData, *moonSurfaceData, moonModel[16], moonMvp[16];
+    float *mapped[2], *surfaceData, *gridData, *moonGridData, *moonSurfaceData;
+    MATRIX moonModel, moonMvp;
     uint16_t *indexData;
     uint32_t indexCount = 0;
     PvkShaderModule cs, vs, fs;
@@ -203,7 +173,9 @@ int main(void)
     PvkCommandBuffer cmd;
     PvkFence fence;
     PvkSemaphore imageAvailable, renderDone;
-    float proj[16];
+    MATRIX proj;
+    VECTOR tilt = { 0.2f, 0.0f, 0.0f, 0.0f };
+    VECTOR move = { 0.0f, -0.25f, -1.9f, 1.0f };
     Push push;
 
     PvkInstanceCreateInfo instanceInfo = { .applicationName = "water" };
@@ -303,7 +275,7 @@ int main(void)
             moonSurfaceData[(s * 3 + k) * 4 + 1] = 0.5f;
         }
     /* The disc stands upright 8 units in front of the camera, 8 degrees above the water's horizon. */
-    mat_identity(moonModel);
+    matrix_unit(moonModel);
     moonModel[5] = 0.0f; moonModel[6] = 1.0f;
     moonModel[9] = 1.0f; moonModel[10] = 0.0f;
     moonModel[13] = 1.735f; moonModel[14] = -6.11f;
@@ -451,11 +423,11 @@ int main(void)
     /* The mesh's indices: the quads on or near the screen. The camera stays still, so the rest are
      * left out once here; their corners would land outside the GS's 4096-pixel space. */
     {
-        float rx[16], t[16], m[16];
-        mat_rotate_x(rx, 0.2f);
-        mat_translate(t, 0.0f, -0.25f, -1.9f);
-        mat_mul(m, t, rx);
-        mat_mul(m, proj, m);
+        MATRIX m;
+        matrix_unit(m);
+        matrix_rotate(m, m, tilt);
+        matrix_translate(m, m, move);
+        matrix_multiply(m, m, proj);
         for (int y = 0; y < ROWS - 1; y++)
             for (int x = 0; x < COLS - 1; x++) {
                 uint16_t a = (uint16_t)(y * COLS + x), b = (uint16_t)(a + 1), c = (uint16_t)(a + COLS), d = (uint16_t)(c + 1);
@@ -486,7 +458,7 @@ int main(void)
     for (unsigned frame = 0;; frame++) {
         uint32_t imageIndex, current = frame & 1;
         size_t offsets[2] = { 0, 0 };
-        float rx[16], t[16], dropRow;
+        float dropRow;
 
         /* A small drop every 20 frames at a random cell (as many per area as every 60 frames on the
          * 64x64 grid), the first one in front of the camera. */
@@ -499,11 +471,11 @@ int main(void)
         }
         dropRow = push.drop[1];
         /* The surface stays still; the camera stands low over the water, looking out across it. */
-        mat_rotate_x(rx, 0.2f);
-        mat_translate(t, 0.0f, -0.25f, -1.9f);
-        mat_mul(push.mvp, t, rx);
-        mat_mul(push.mvp, proj, push.mvp);
-        mat_mul(moonMvp, push.mvp, moonModel);
+        matrix_unit(push.mvp);
+        matrix_rotate(push.mvp, push.mvp, tilt);
+        matrix_translate(push.mvp, push.mvp, move);
+        matrix_multiply(push.mvp, push.mvp, proj);
+        matrix_multiply(moonMvp, moonModel, push.mvp);
 
         /* The command buffer is re-recorded below, so the previous frame (or the upload) must be done with it. */
         CHECK(pvkWaitForFences(device, 1, &fence));

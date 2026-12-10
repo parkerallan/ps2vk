@@ -10,7 +10,7 @@ EE_OBJS = main.o
 SHADERS = build/cube_vert.pvs build/cube_frag.pvs
 EE_INCS = -I$(PS2VK)/include -I$(PS2SDK)/ports/include
 # libpng and zlib come from ps2sdk-ports.
-EE_LIBS = -L$(PS2VK)/lib -L$(PS2SDK)/ports/lib -lps2vk -ldraw -lgraph -lpacket2 -ldma -lpng -lz -lm
+EE_LIBS = -L$(PS2VK)/lib -L$(PS2SDK)/ports/lib -lps2vk -ldraw -lgraph -lpacket2 -ldma -lpng -lz -lmath3d -lm
 EE_WARNFLAGS = -Wall -Wextra
 
 all: $(EE_BIN) $(SHADERS)

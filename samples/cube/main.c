@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math3d.h>
 
 #include <png.h>
 
@@ -186,45 +187,6 @@ static int load_png(const char *path, Picture *pic)
 }
 
 /* Column-major 4x4 matrices: m[col * 4 + row]. */
-static void mat_identity(float *m)
-{
-    memset(m, 0, 16 * sizeof(float));
-    m[0] = m[5] = m[10] = m[15] = 1.0f;
-}
-
-static void mat_mul(float *out, const float *a, const float *b)
-{
-    float r[16];
-    for (int c = 0; c < 4; c++)
-        for (int rw = 0; rw < 4; rw++) {
-            float s = 0.0f;
-            for (int k = 0; k < 4; k++)
-                s += a[k * 4 + rw] * b[c * 4 + k];
-            r[c * 4 + rw] = s;
-        }
-    memcpy(out, r, sizeof(r));
-}
-
-static void mat_rotate_y(float *m, float angle)
-{
-    mat_identity(m);
-    m[0] = cosf(angle);  m[8]  = sinf(angle);
-    m[2] = -sinf(angle); m[10] = cosf(angle);
-}
-
-static void mat_rotate_x(float *m, float angle)
-{
-    mat_identity(m);
-    m[5] = cosf(angle); m[9]  = -sinf(angle);
-    m[6] = sinf(angle); m[10] = cosf(angle);
-}
-
-static void mat_translate(float *m, float x, float y, float z)
-{
-    mat_identity(m);
-    m[12] = x; m[13] = y; m[14] = z;
-}
-
 /* Vulkan clip space: y points down, depth 0 (near) to 1 (far). */
 static void mat_perspective(float *m, float fovY, float aspect, float near, float far)
 {
@@ -268,7 +230,7 @@ int main(void)
     static Position positions[24];
     static TexCoord uvs[24];
     static uint16_t indices[36];
-    float proj[16];
+    MATRIX proj;
     Picture pic;
 
     build_cube(positions, uvs, indices);
@@ -581,14 +543,14 @@ int main(void)
 
     for (unsigned frame = 0;; frame++) {
         uint32_t imageIndex;
-        float ry[16], rx[16], t[16], mvp[16];
+        VECTOR spin = { (float)frame * 0.013f, (float)frame * 0.02f, 0.0f, 0.0f };
+        VECTOR move = { 0.0f, 0.0f, -4.0f, 1.0f };
+        MATRIX mvp;
 
-        mat_rotate_y(ry, (float)frame * 0.02f);
-        mat_rotate_x(rx, (float)frame * 0.013f);
-        mat_translate(t, 0.0f, 0.0f, -4.0f);
-        mat_mul(mvp, rx, ry);        /* model: spin about y, then x */
-        mat_mul(mvp, t, mvp);        /* view: push it in front of the camera */
-        mat_mul(mvp, proj, mvp);     /* projection */
+        matrix_unit(mvp);
+        matrix_rotate(mvp, mvp, spin);     /* model: spin about y, then x */
+        matrix_translate(mvp, mvp, move);  /* view: push it in front of the camera */
+        matrix_multiply(mvp, mvp, proj);   /* projection */
 
         /* The command buffer is re-recorded below, so the previous frame must be done with it. */
         CHECK(pvkWaitForFences(device, 1, &fence));
