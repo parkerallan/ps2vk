@@ -3871,6 +3871,21 @@ PvkResult pvkGetQueryPoolResults(PvkDevice device, PvkQueryPool pool, uint32_t f
  * Declared here, implemented in src/ps2vk_lib.c on top of the pvk functions.
  * A helper creates nothing an application could not create with the pvk
  * functions.
+ *
+ * @anchor paths
+ * A path given to a helper or to the GUI library is a file name with its
+ * device and is passed to the C library's fopen() unchanged.
+ *
+ * | Device | Files | Form of the path |
+ * | --- | --- | --- |
+ * | host: | The folder of the PC the ELF was started from | host:texture.png, host:build/cube_vert.pvs |
+ * | cdrom0: | The disc in the PS2's drive (drive number 0, the only one), an ISO 9660 file system | cdrom0:\\TEXTURE.PNG;1, cdrom0:\\DATA\\TEXTURE.PNG;1 |
+ *
+ * | Part of a cdrom0: path | Rule |
+ * | --- | --- |
+ * | File and folder names | Upper case, as ISO 9660 stores them. A lower case name is not found. |
+ * | ;1 after the file name | The file's version number. ISO 9660 stores a version number with every file name, written after a semicolon, and a disc holds version 1 of each file. The PS2's disc driver also finds the file when ;1 is left out. |
+ * | Separator | A backslash or a forward slash. The separator after cdrom0: may be left out. |
  * @{
  */
 
@@ -3916,7 +3931,7 @@ typedef struct PvklImage {
  * application links libpng and zlib from ps2sdk-ports (-lpng -lz) after
  * libps2vk.a.
  *
- * @param path             File name with its device, such as a host: or cdrom0: path.
+ * @param path             File name with its device, see @ref paths.
  * @param format           Image format of the texture.
  * @param colorTableFormat Color table format: PVK_FORMAT_CT32 or PVK_FORMAT_CT16 for an indexed image format, PVK_FORMAT_UNDEFINED for no color table.
  * @param image            Filled in on success; zeroed on failure. Released with pvklFreeImage().
@@ -3952,10 +3967,44 @@ void pvklFreeImage(PvklImage *image);
  *
  * Positions and sizes are framebuffer pixels of the context's width and
  * height, origin at the top left, +y down.
+ *
+ * A widget's texture is a PNG file named with pvkgSetTexture(). The context
+ * reads the file with pvklLoadImage() and keeps one texture per file in GS
+ * VRAM; pvkgUploadTextures() records the copy of the texels into GS VRAM.
+ *
+ * A label's font is a .pvf file named with pvkgSetFont(). The file is made
+ * from a TrueType font when the program is built: a rule in the program's
+ * Makefile runs tools/fontc, a program for the PC that the ps2vk Makefile
+ * builds, and lists the heights the program draws text at. The rule's
+ * command is:
+ *
+ *     fontc font.ttf -o font.pvf size [size ...]
+ *
+ * | Argument | Meaning |
+ * | --- | --- |
+ * | font.ttf | The TrueType font. The font must have a glyph for '?'. |
+ * | -o font.pvf | The file to write. |
+ * | size | A height in pixels, 4 to 256, from the top of the tallest glyph to the bottom of the lowest. 1 to PVKG_MAX_FONT_SIZES sizes. |
+ *
+ * For each size the file holds the size's line metrics, one record per
+ * glyph (the codepoints 0x20 to 0x7E and 0xA0 to 0xFF the font has) and
+ * the font's kerning pairs. The glyphs of all sizes are drawn into one
+ * PVK_FORMAT_T4 image, the atlas: a texel is how much of the pixel the
+ * glyph covers, 0 to 15. The atlas's sides are powers of two, 1024 at most.
+ *
+ * | Part of a .pvf file | Bytes | Content |
+ * | --- | --- | --- |
+ * | Header | 20 | "PVKF", version 1, atlas width, atlas height, number of sizes: 5 × uint32_t |
+ * | Size, once per size | 24 | Pixel size, ascent, descent, line height: 4 × float. Glyph count, kerning pair count: 2 × uint32_t |
+ * | Glyph, once per glyph of the size | 40 | Codepoint: uint32_t. Advance, bearing x, bearing y, width, height, then left, top, right, bottom in atlas texels: 9 × float |
+ * | Kerning pair, once per pair of the size | 12 | Left codepoint, right codepoint: 2 × uint32_t. Advance: float |
+ * | Atlas | width × height / 2 | The texels, 4 bits each, the texel with the lower x in the low 4 bits of a byte |
+ *
+ * All numbers are little endian, the byte order of the EE.
  * @{
  */
 
-/** @brief A GUI context: the widget tree, its draw list, and the pipeline and vertex buffer the draw list is drawn with. */
+/** @brief A GUI context: the widget tree, its textures, its fonts, its text, its draw list, and the pipelines and vertex buffer the draw list is drawn with. */
 typedef struct PvkgContext_T *PvkgContext;
 
 /** @brief Most widgets a context can be created for, the root included. */
@@ -3963,6 +4012,18 @@ typedef struct PvkgContext_T *PvkgContext;
 
 /** @brief Most levels of the tree below the root: a child of the root is at depth 1. Layout and emit recurse once per level. */
 #define PVKG_MAX_DEPTH 32
+
+/** @brief Size of the buffer a texture's file name is kept in: a path given to pvkgSetTexture() is at most PVKG_MAX_PATH - 1 characters. */
+#define PVKG_MAX_PATH 128
+
+/** @brief Size of the longest string a widget keeps, its terminating 0 included: pvkgSetText() keeps the first PVKG_MAX_TEXT - 1 bytes. */
+#define PVKG_MAX_TEXT 4096
+
+/** @brief Most glyphs one widget's text is drawn with; the text after them is not drawn. */
+#define PVKG_MAX_GLYPHS 2048
+
+/** @brief Most sizes one .pvf font file holds. */
+#define PVKG_MAX_FONT_SIZES 8
 
 /**
  * @brief Names one widget of a context.
@@ -4009,6 +4070,20 @@ typedef enum PvkgAnchor {
     PVKG_ANCHOR_BOTTOM_RIGHT = 8  /**< Bottom-right corners. */
 } PvkgAnchor;
 
+/** @brief Where a widget's text sits in the widget's rectangle, left to right. */
+typedef enum PvkgAlignH {
+    PVKG_ALIGN_LEFT   = 0, /**< The text's left edge on the rectangle's left edge. The value a new panel or image has. */
+    PVKG_ALIGN_CENTER = 1, /**< The text's middle on the rectangle's middle. The value a new label has. */
+    PVKG_ALIGN_RIGHT  = 2  /**< The text's right edge on the rectangle's right edge. */
+} PvkgAlignH;
+
+/** @brief Where a widget's text sits in the widget's rectangle, top to bottom. */
+typedef enum PvkgAlignV {
+    PVKG_ALIGN_TOP    = 0, /**< The first line's top on the rectangle's top edge. The value a new panel or image has. */
+    PVKG_ALIGN_MIDDLE = 1, /**< The middle of the lines on the rectangle's middle. The value a new label has. */
+    PVKG_ALIGN_BOTTOM = 2  /**< The last line's bottom on the rectangle's bottom edge. */
+} PvkgAlignV;
+
 /** @brief A widget's rectangle after layout, in framebuffer pixels. */
 typedef struct PvkgRect {
     float x0; /**< Left edge. */
@@ -4019,12 +4094,16 @@ typedef struct PvkgRect {
 
 /** @brief What a widget is. */
 typedef enum PvkgWidgetKind {
-    PVKG_WIDGET_KIND_PANEL = 0 /**< A rectangle filled with the widget's color. */
+    PVKG_WIDGET_KIND_PANEL = 0, /**< A rectangle filled with the widget's color or, when the widget has a texture, with the texture multiplied by the widget's color. */
+    PVKG_WIDGET_KIND_LABEL = 1, /**< The widget's text in the widget's font and color, see pvkgSetText(). A label has no background: without text or without a font the widget draws nothing. */
+    PVKG_WIDGET_KIND_IMAGE = 2  /**< A rectangle filled with the widget's texture multiplied by the widget's color. Without a texture the widget draws nothing. */
 } PvkgWidgetKind;
 
 /** @brief What the GS does with a quad of the draw list. */
 typedef enum PvkgQuadKind {
-    PVKG_QUAD_KIND_SOLID = 0 /**< An untextured sprite in the quad's color. */
+    PVKG_QUAD_KIND_SOLID   = 0, /**< An untextured sprite in the quad's color. */
+    PVKG_QUAD_KIND_TEXTURE = 1, /**< A textured sprite: each texel multiplied by the quad's color (GS TEX0.TFX = MODULATE, TCC = 1). */
+    PVKG_QUAD_KIND_GLYPH   = 2  /**< One glyph of a font's atlas: a sprite in the quad's color, its alpha multiplied by the glyph's coverage of each pixel. */
 } PvkgQuadKind;
 
 /** @brief One rectangle of the draw list, in framebuffer pixels. */
@@ -4033,13 +4112,13 @@ typedef struct PvkgQuad {
     float        y0;        /**< Top edge. */
     float        x1;        /**< Right edge; the GS draws up to, not including, the pixel there. */
     float        y1;        /**< Bottom edge; the GS draws up to, not including, the line there. */
-    float        u0;        /**< Texture coordinate at the left edge. Not read for PVKG_QUAD_KIND_SOLID. */
-    float        v0;        /**< Texture coordinate at the top edge. */
-    float        u1;        /**< Texture coordinate at the right edge. */
-    float        v1;        /**< Texture coordinate at the bottom edge. */
+    float        u0;        /**< Texture coordinate at the left edge, in texels. Not read for PVKG_QUAD_KIND_SOLID. */
+    float        v0;        /**< Texture coordinate at the top edge, in texels. */
+    float        u1;        /**< Texture coordinate at the right edge, in texels: the texture's width for a whole texture. */
+    float        v1;        /**< Texture coordinate at the bottom edge, in texels: the texture's height for a whole texture. */
     float        rgba[4];   /**< Red, green, blue, alpha, each 0 to 1. */
     PvkgQuadKind kind;      /**< How the quad is drawn. */
-    int32_t      textureId; /**< -1: nothing to sample. */
+    int32_t      textureId; /**< PVKG_QUAD_KIND_TEXTURE: number of the context's texture the quad samples, counted from 0 in the order the textures were loaded. PVKG_QUAD_KIND_GLYPH: number of the context's font, counted the same way. -1 for PVKG_QUAD_KIND_SOLID. */
 } PvkgQuad;
 
 /**
@@ -4084,7 +4163,10 @@ typedef struct PvkgContextCreateInfo {
     uint32_t          width;                   /**< Width of the reference space in pixels. */
     uint32_t          height;                  /**< Height of the reference space in pixels. */
     uint32_t          maxWidgets;              /**< Size of the widget array, the root included: 2 to PVKG_MAX_WIDGETS. */
-    uint32_t          maxQuads;                /**< Most quads one draw list holds; 0 = maxWidgets. The vertex buffer takes 64 bytes of EE RAM per quad. */
+    uint32_t          maxQuads;                /**< Most quads one draw list holds; 0 = maxWidgets. The vertex buffer takes 96 bytes of EE RAM per quad. */
+    uint32_t          maxFonts;                /**< Most fonts the context holds: the number of different files pvkgSetFont() can load. 0: the context holds no font. */
+    uint32_t          textPoolSize;            /**< Bytes of EE RAM for the strings of all widgets together, each string taking its length plus 1. 0: no widget has text. */
+    uint32_t          maxTextures;             /**< Most textures the context holds: the number of different files pvkgSetTexture() can load. 0: the context holds no texture. */
     PvkFormat         depthAttachmentFormat;   /**< Format of the depth attachment the GUI is drawn with, or PVK_FORMAT_UNDEFINED for none. */
     PvkFormat         stencilAttachmentFormat; /**< Format of the stencil attachment the GUI is drawn with, or PVK_FORMAT_UNDEFINED for none. */
 } PvkgContextCreateInfo;
@@ -4092,11 +4174,13 @@ typedef struct PvkgContextCreateInfo {
 /**
  * @brief Creates a GUI context holding only the root widget.
  *
- * Allocates the widget array and the quad array in EE RAM, a vertex buffer
- * of 2 vertices per quad, and a pipeline that draws
+ * Allocates the widget array, the quad array and the texture array in EE
+ * RAM, a vertex buffer of 2 vertices per quad, and two pipelines that draw
  * PVK_PRIMITIVE_TOPOLOGY_SPRITE_LIST with source-alpha blending, no depth
- * test and no depth write. The pipeline's two shaders are built into the
- * library.
+ * test and no depth write: one for PVKG_QUAD_KIND_SOLID and one for
+ * PVKG_QUAD_KIND_TEXTURE. The pipelines' shaders are built into the
+ * library. Textures are read through one sampler: nearest filtering,
+ * clamp to edge, unnormalizedCoordinates.
  *
  * @param device The device.
  * @param info Reference space, array sizes and attachment formats.
@@ -4109,7 +4193,7 @@ typedef struct PvkgContextCreateInfo {
 PvkResult pvkgCreateContext(PvkDevice device, const PvkgContextCreateInfo *info, PvkgContext *context);
 
 /**
- * @brief Destroys a context, its widgets, its pipeline and its vertex buffer.
+ * @brief Destroys a context, its widgets, its textures, its pipelines and its vertex buffer.
  * @param device The device.
  * @param context The context, or NULL; no submitted command buffer may still run a command buffer pvkgRecord() recorded from the context.
  */
@@ -4119,8 +4203,9 @@ void pvkgDestroyContext(PvkDevice device, PvkgContext context);
  * @brief Creates a widget as the last child of a parent.
  *
  * The new widget is anchored at its parent's top-left corner with no
- * offset, 100 × 100 pixels, opaque white. It is drawn after its parent and
- * after the children its parent already has, so on top of them.
+ * offset, 100 × 100 pixels, opaque white, with no texture, no text, no
+ * font and a font size of 32. It is drawn after its parent and after the
+ * children its parent already has, so on top of them.
  *
  * @param context The context.
  * @param kind What the widget is.
@@ -4220,22 +4305,200 @@ void pvkgSetVisible(PvkgContext context, PvkgHandle widget, int visible);
 int pvkgGetVisible(PvkgContext context, PvkgHandle widget);
 
 /**
- * @brief Sets a widget's color: a panel's fill.
+ * @brief Sets a widget's color: a panel's fill, the color a widget's texture is multiplied by, or the color of a label's text.
  * @param context The context.
  * @param widget The widget.
  * @param r Red, 0 to 1.
  * @param g Green, 0 to 1.
  * @param b Blue, 0 to 1.
- * @param a Alpha, 0 to 1: how much of the color replaces the pixels behind the widget. A panel with alpha 0 draws nothing.
+ * @param a Alpha, 0 to 1: how much of the color replaces the pixels behind the widget. A panel with alpha 0 and no texture draws nothing.
  */
 void pvkgSetColor(PvkgContext context, PvkgHandle widget, float r, float g, float b, float a);
+
+/**
+ * @brief Gives a widget the texture of a PNG file, or takes the widget's texture away.
+ *
+ * The context keeps one texture for each different combination of @p path,
+ * @p format and @p colorTableFormat. The first call with a combination
+ * reads the file with pvklLoadImage(), creates the texture's image in GS
+ * VRAM (and, for image formats PVK_FORMAT_T8 and PVK_FORMAT_T4, the color
+ * table's image), and keeps the texels in EE RAM until
+ * pvkgUploadTextures() has recorded their copy. A later call with the same
+ * combination, for any widget, uses the texture the context already holds.
+ * A texture stays in GS VRAM until pvkgDestroyContext().
+ *
+ * | Widget | With a texture | Without a texture, or before pvkgUploadTextures() recorded the texture's copy |
+ * | --- | --- | --- |
+ * | PVKG_WIDGET_KIND_PANEL | The texture stretched over the widget's rectangle, each texel multiplied by the widget's color. | The widget's color. |
+ * | PVKG_WIDGET_KIND_IMAGE | The texture stretched over the widget's rectangle, each texel multiplied by the widget's color. | Nothing. |
+ *
+ * The GS reads the nearest texel. Texel alpha and the alpha of the widget's
+ * color are multiplied, so a texel with alpha 0 leaves the pixels behind
+ * the widget unchanged. The GS multiplies as texel × color / 0x80, so the
+ * red, green and blue of the widget's color reach the GS as 0 to 0x80: a
+ * color of 1 leaves a texel as the file has it, and no color makes a texel
+ * brighter.
+ *
+ * When the file does not load, the context already holds
+ * PvkgContextCreateInfo::maxTextures textures, or GS VRAM or EE RAM runs
+ * out, the call prints the reason and the widget is left without a
+ * texture.
+ *
+ * @param context The context.
+ * @param widget The widget.
+ * @param path File name with its device, see @ref paths, at most PVKG_MAX_PATH - 1 characters; NULL or an empty string takes the widget's texture away.
+ * @param format Image format of the texture, see pvklLoadImage().
+ * @param colorTableFormat Color table format, see pvklLoadImage().
+ */
+void pvkgSetTexture(PvkgContext context, PvkgHandle widget, const char *path, PvkFormat format, PvkFormat colorTableFormat);
+
+/**
+ * @brief Sets the border of a widget's texture that keeps its size when the widget is larger or smaller than the texture.
+ *
+ * With a border above 0, pvkgEmit() cuts the widget's rectangle and the
+ * widget's texture into a grid of 3 × 3 cells and adds one quad per cell:
+ *
+ * | Cells | Widget pixels | Texels |
+ * | --- | --- | --- |
+ * | 4 corners | @p slice wide, @p slice high | @p slice wide, @p slice high: drawn texel for pixel |
+ * | Top and bottom edge | The width between the corners, @p slice high | The texture's width less 2 × @p slice, @p slice high: stretched along x only |
+ * | Left and right edge | @p slice wide, the height between the corners | @p slice wide, the texture's height less 2 × @p slice: stretched along y only |
+ * | Middle | The width and the height between the corners | The texels inside the border: stretched along x and y |
+ *
+ * Along x the border is at most half the widget's width and at most half
+ * the texture's width; along y at most half of the two heights. A cell
+ * that is left with no width or no height adds no quad, so a widget takes
+ * up to 9 quads of PvkgContextCreateInfo::maxQuads. All quads of one
+ * widget have one texture and one color and draw as one batch.
+ *
+ * The border has no effect on a widget without a texture.
+ *
+ * @param context The context.
+ * @param widget The widget.
+ * @param slice The border in pixels of the widget and texels of the texture; 0, the value a new widget has, or less for no border: the whole texture stretched over the widget.
+ */
+void pvkgSetSlice(PvkgContext context, PvkgHandle widget, float slice);
+
+/**
+ * @brief Sets a widget's text.
+ *
+ * The string is copied into the context's text pool, see
+ * PvkgContextCreateInfo::textPoolSize. When the pool has no room for the
+ * string, the call prints that and the widget keeps the text it had.
+ *
+ * A PVKG_WIDGET_KIND_LABEL with text and a font draws the text in the
+ * widget's color, one quad per glyph, all in one batch. The text of a
+ * widget of another kind is kept and not drawn.
+ *
+ * | Byte of the string | Drawn as |
+ * | --- | --- |
+ * | 0x20 to 0x7E | The glyph of that codepoint. A space draws nothing and moves on by the space's advance. |
+ * | UTF-8 of codepoints 0xA0 to 0xFF | The glyph of that codepoint. |
+ * | 0x0A (newline) | Nothing: the next glyph starts the next line. |
+ * | Any other byte (a tab included), any other codepoint, or a codepoint the font has no glyph for | The glyph of '?'. |
+ *
+ * | Step of the layout | Rule |
+ * | --- | --- |
+ * | Size | The size of the font file nearest to pvkgSetFontSize(), the smaller of two equally near. Glyphs are drawn texel for pixel, never scaled. |
+ * | Line | Glyphs follow each other by their advance plus the kerning of each pair; a line is the size's line height tall. |
+ * | Wrap | With pvkgSetWrap(), a word that would pass the rectangle's width starts the next line; spaces at the start of a wrapped line are dropped; a word wider than the rectangle breaks between two glyphs. |
+ * | Block | The lines form a block as wide as the widest line. pvkgSetAlign() places the block in the widget's rectangle; text larger than the rectangle is drawn outside the rectangle, not cut. |
+ * | Pixels | Each glyph is moved to whole pixels. |
+ *
+ * @param context The context.
+ * @param widget The widget.
+ * @param text The string, UTF-8, ending in 0; the first PVKG_MAX_TEXT - 1 bytes are kept. NULL or an empty string takes the widget's text away.
+ */
+void pvkgSetText(PvkgContext context, PvkgHandle widget, const char *text);
+
+/**
+ * @brief Returns a widget's text.
+ * @param context The context.
+ * @param widget The widget.
+ * @return The string in the context's text pool, valid until the next pvkgSetText() or pvkgDestroyContext(); an empty string for a widget without text or a handle that names no widget.
+ */
+const char *pvkgGetText(PvkgContext context, PvkgHandle widget);
+
+/**
+ * @brief Gives a widget the font of a .pvf file, or takes the widget's font away.
+ *
+ * The context keeps one font per @p path. The first call with a path reads
+ * the file, keeps the glyph records in EE RAM and creates the atlas in GS
+ * VRAM: a PVK_FORMAT_T4 image and a 16-color PVK_FORMAT_CT32 color table,
+ * white with alpha 0 to 0x80 by coverage. pvkgUploadTextures() records
+ * the atlas's copy into GS VRAM; text in the font is drawn from the next
+ * pvkgRecord() after that. A font stays in GS VRAM until
+ * pvkgDestroyContext().
+ *
+ * When the file does not load, the context already holds
+ * PvkgContextCreateInfo::maxFonts fonts, or GS VRAM or EE RAM runs out,
+ * the call prints the reason and the widget is left without a font.
+ *
+ * @param context The context.
+ * @param widget The widget.
+ * @param path File name with its device, see @ref paths, at most PVKG_MAX_PATH - 1 characters; NULL or an empty string takes the widget's font away.
+ */
+void pvkgSetFont(PvkgContext context, PvkgHandle widget, const char *path);
+
+/**
+ * @brief Sets the size a widget's text is drawn at.
+ * @param context The context.
+ * @param widget The widget.
+ * @param pixels The size asked for, in pixels; 0 or less is taken as 1. The text is drawn at the size of the font file nearest to this value. A new widget has 32.
+ */
+void pvkgSetFontSize(PvkgContext context, PvkgHandle widget, float pixels);
+
+/**
+ * @brief Sets where a widget's text sits in the widget's rectangle.
+ * @param context The context.
+ * @param widget The widget.
+ * @param alignH Left to right. A value that is no PvkgAlignH changes nothing.
+ * @param alignV Top to bottom. A value that is no PvkgAlignV changes nothing.
+ */
+void pvkgSetAlign(PvkgContext context, PvkgHandle widget, PvkgAlignH alignH, PvkgAlignV alignV);
+
+/**
+ * @brief Sets whether a widget's text wraps at the width of the widget's rectangle.
+ * @param context The context.
+ * @param widget The widget.
+ * @param wrap Nonzero to wrap; 0, the value a new widget has, for lines that end only at a newline.
+ */
+void pvkgSetWrap(PvkgContext context, PvkgHandle widget, int wrap);
+
+/**
+ * @brief Records the copy into GS VRAM of every texture and font atlas loaded since the last call.
+ *
+ * For each texture pvkgSetTexture() loaded, each font atlas pvkgSetFont()
+ * loaded, and no earlier call recorded,
+ * records into @p cmd a pvkCmdPipelineBarrier() to
+ * PVK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, a pvkCmdCopyBufferToImage() of the
+ * texels (and one of the color table), and a pvkCmdPipelineBarrier() to
+ * PVK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL. With no such texture the call
+ * records nothing. The application submits @p cmd; the widgets of a
+ * recorded texture are drawn from the next pvkgRecord() on, so @p cmd must
+ * run on the GS before the command buffer that pvkgRecord() records.
+ *
+ * The call also frees the EE RAM holding the texels of the textures the
+ * call before recorded: the submission that ran that earlier recording
+ * must have finished (pvkWaitForFences()). Called once per frame in the
+ * frame's primary command buffer, before pvkCmdBeginRendering(), both
+ * rules hold.
+ *
+ * @param context The context.
+ * @param cmd A primary command buffer of the graphics queue family that is recording, outside pvkCmdBeginRendering() / pvkCmdEndRendering().
+ * @return PVK_SUCCESS, or PVK_ERROR_VALIDATION_FAILED for a NULL argument.
+ */
+PvkResult pvkgUploadTextures(PvkgContext context, PvkCommandBuffer cmd);
 
 /**
  * @brief Builds the draw list from the widget tree.
  *
  * Calls pvkgSolveLayout(), then walks the tree from the root, skipping
- * each hidden widget with its subtree, and adds one quad per panel that
- * has a size and a nonzero alpha. Quads past
+ * each hidden widget with its subtree, and adds one quad per widget that
+ * has a size and something to draw, see pvkgSetTexture(), or up to 9 for a
+ * widget with a border, see pvkgSetSlice(), or one per glyph of a label,
+ * see pvkgSetText(); a panel without a texture needs a nonzero alpha.
+ * Quads past
  * PvkgContextCreateInfo::maxQuads are dropped. The quads are then grouped
  * into batches, see PvkgBatch.
  *
@@ -4248,9 +4511,10 @@ const PvkgDrawList *pvkgEmit(PvkgContext context);
  * @brief Records the GUI into a secondary command buffer, unless the command buffer already holds the GUI as it is.
  *
  * The context remembers the command buffer it recorded last and whether a
- * widget changed since: pvkgCreateWidget(), pvkgDestroyWidget() and every
- * pvkgSet function given a handle that names a widget count as a change,
- * also when the value set is the one the widget had. Called with that same
+ * widget changed since: pvkgCreateWidget(), pvkgDestroyWidget(), every
+ * pvkgSet function given a handle that names a widget, and a
+ * pvkgUploadTextures() that recorded a texture count as a change, also
+ * when the value set is the one the widget had. Called with that same
  * command buffer and no change, pvkgRecord() returns PVK_SUCCESS at once:
  * no pvkgEmit(), no vertex written, the recording untouched. So the
  * application calls pvkgRecord() every frame and executes @p cmd every
@@ -4259,8 +4523,10 @@ const PvkgDrawList *pvkgEmit(PvkgContext context);
  * Otherwise it calls pvkgEmit(), writes 2 vertices per quad into the
  * context's vertex buffer, then begins @p cmd with
  * PVK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT and the context's
- * attachment formats, binds the pipeline and the vertex buffer, records one
- * pvkCmdDraw() per batch, of 2 vertices per quad, and ends @p cmd. The
+ * attachment formats, and records one pvkCmdDraw() per batch, of 2
+ * vertices per quad, binding the batch's pipeline when the kind changes and
+ * the texture's descriptor set for a PVKG_QUAD_KIND_TEXTURE batch, and ends
+ * @p cmd. The
  * application runs @p cmd with pvkCmdExecuteCommands() inside a
  * pvkCmdBeginRendering() that has
  * PVK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT.
