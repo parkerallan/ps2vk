@@ -2,7 +2,9 @@
 
 ps2vk is a graphics API for the PlayStation 2 modeled on Vulkan. Applications follow the same structure as a Vulkan program: resources are created up front, drawing work is recorded into command buffers, and the recorded work is submitted to the hardware. ps2vk translates that work into operations on the PS2's graphics hardware.
 
-ps2vk includes a shader compiler, which allows shaders to be written in GLSL rather than PS2 assembly. For more technical details, view the [documentation](https://parkerallan.github.io/ps2vk/).
+ps2vk includes additional features like a shader compiler and retained-mode GUI library. 
+
+For more technical details, view the [documentation](https://parkerallan.github.io/ps2vk/).
 
 ## Shaders
 
@@ -37,7 +39,7 @@ Those coming from Vulkan will find the same design pattern, where we write a com
 
 ## Status
 
-[PLAN.md](PLAN.md) lists every planned feature, with the ones already implemented marked ✓. The [API reference](https://parkerallan.github.io/ps2vk/) is rebuilt from `include/ps2vk.h` on every push.
+[PLAN.md](PLAN.md) lists every planned feature, with the ones already implemented marked ✓.
 
 ## Setup
 
