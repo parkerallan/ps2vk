@@ -3865,6 +3865,82 @@ PvkResult pvkGetQueryPoolResults(PvkDevice device, PvkQueryPool pool, uint32_t f
 /** @} */
 
 /**
+ * @defgroup helpers Helper functions
+ * @brief The steps most applications repeat, each as one call.
+ *
+ * Declared here, implemented in src/ps2vk_lib.c on top of the pvk functions.
+ * A helper creates nothing an application could not create with the pvk
+ * functions.
+ * @{
+ */
+
+/** @brief A PNG read by pvklLoadImage(): the texels of a texture and, for image formats PVK_FORMAT_T8 and PVK_FORMAT_T4, the texture's color table. */
+typedef struct PvklImage {
+    uint32_t  width;             /**< Width of the texture in texels. */
+    uint32_t  height;            /**< Height of the texture in texels. */
+    PvkFormat format;            /**< Image format of the texture. */
+    void     *texels;            /**< The texels, top row first, as pvkCmdCopyBufferToImage() reads them. Freed by pvklFreeImage(). */
+    size_t    texelSize;         /**< Bytes at @c texels. */
+    uint32_t  rowBytes;          /**< Bytes of one row of @c texels. */
+    PvkFormat colorTableFormat;  /**< Color table format; PVK_FORMAT_UNDEFINED when the texture has no color table. */
+    uint32_t  colorTableEntries; /**< Width of the color table: 256 or 16 colors; 0 when the texture has no color table. */
+    size_t    colorTableSize;    /**< Bytes of @c colorTable in use. */
+    uint8_t   colorTable[1024];  /**< The color table, as pvkCmdCopyBufferToImage() reads a color table. */
+} PvklImage;
+
+/**
+ * @brief Reads a PNG file into EE RAM as the texels of a texture and, for image formats PVK_FORMAT_T8 and PVK_FORMAT_T4, the texture's color table.
+ *
+ * | Image format, @p format | PNG file it loads | Texels returned | Texel bytes for 256×256 | Color table |
+ * | --- | --- | --- | --- | --- |
+ * | PVK_FORMAT_CT32 | Any PNG | 4 bytes each: red, green, blue, alpha. PNG alpha 0..255 becomes 0..0x80. | 262144 | Not indexed: none |
+ * | PVK_FORMAT_CT24 | Any PNG | 3 bytes each: red, green, blue. PNG alpha is dropped. | 196608 | Not indexed: none |
+ * | PVK_FORMAT_CT16 | Any PNG | 2 bytes each: red, green, blue cut to 5 bits each, alpha 1 bit, set for PNG alpha 128..255. | 131072 | Not indexed: none |
+ * | PVK_FORMAT_T8 | A 256-color PNG | 1 byte each: the pixel's color number in the PNG, 0..255. | 65536 | Indexed: requires one. Returned with the PNG's 256 colors, in color number order. |
+ * | PVK_FORMAT_T4 | A 16-color PNG | 4 bits each, two texels per byte: the pixel's color number in the PNG, 0..15. | 32768 | Indexed: requires one. Returned with the PNG's 16 colors, in color number order. |
+ *
+ * | Color table format, @p colorTableFormat | Each color of the color table | Bytes for 256 colors | Bytes for 16 colors |
+ * | --- | --- | --- | --- |
+ * | PVK_FORMAT_CT32 | 4 bytes: red, green, blue, alpha. PNG alpha 0..255 becomes 0..0x80, so every color has its own transparency. | 1024 | 64 |
+ * | PVK_FORMAT_CT16 | 2 bytes: red, green, blue cut to 5 bits each, alpha 1 bit, set for PNG alpha 128..255, so a color is opaque or fully transparent. | 512 | 32 |
+ * | PVK_FORMAT_UNDEFINED | No color table: for the image formats that are not indexed. | 0 | 0 |
+ *
+ * An indexed image format with color table format PVK_FORMAT_UNDEFINED
+ * fails: an indexed image format requires a color table.
+ *
+ * A PNG with more than 256 colors does not load as image format
+ * PVK_FORMAT_T8 or PVK_FORMAT_T4, and a PNG with more than 16 colors does
+ * not load as image format PVK_FORMAT_T4: pvklLoadImage() fails.
+ *
+ * The PNG's width and height must be powers of two from 8 to 1024. The
+ * application links libpng and zlib from ps2sdk-ports (-lpng -lz) after
+ * libps2vk.a.
+ *
+ * @param path             File name with its device, such as a host: or cdrom0: path.
+ * @param format           Image format of the texture.
+ * @param colorTableFormat Color table format: PVK_FORMAT_CT32 or PVK_FORMAT_CT16 for an indexed image format, PVK_FORMAT_UNDEFINED for no color table.
+ * @param image            Filled in on success; zeroed on failure. Released with pvklFreeImage().
+ * @return PVK_SUCCESS; PVK_ERROR_INITIALIZATION_FAILED when the file cannot be
+ *         opened; PVK_ERROR_FORMAT_NOT_SUPPORTED when the file is not a PNG,
+ *         its width or height is not a power of two from 8 to 1024, or the
+ *         PNG is not one the image format takes;
+ *         PVK_ERROR_OUT_OF_HOST_MEMORY; or PVK_ERROR_VALIDATION_FAILED for a
+ *         NULL or invalid argument, or an indexed image format with color
+ *         table format PVK_FORMAT_UNDEFINED. The reason is printed.
+ */
+PvkResult pvklLoadImage(const char *path, PvkFormat format, PvkFormat colorTableFormat, PvklImage *image);
+
+/**
+ * @brief Frees the texels of an image read by pvklLoadImage() and zeroes the structure.
+ *
+ * The texels are no longer needed once they are copied into a staging
+ * buffer. A NULL @p image or one already freed is ignored.
+ */
+void pvklFreeImage(PvklImage *image);
+
+/** @} */
+
+/**
  * @defgroup gui GUI library
  * @brief A retained-mode GUI: a tree of widgets created once, kept between frames and drawn as GS sprites.
  *

@@ -4,9 +4,9 @@
 EE_LIB  = lib/libps2vk.a
 EE_OBJS = src/pvk_device.o src/pvk_swapchain.o src/pvk_image.o src/pvk_sampler.o src/pvk_memory.o src/pvk_shader.o \
           src/pvk_descriptor.o src/pvk_pipeline.o src/pvk_tess.o src/pvk_cmd.o src/pvk_queue.o src/pvk_query.o \
-          tools/rml/ps2vk_rml.o
+          src/ps2vk_lib.o tools/rml/ps2vk_rml.o
 RML_SHADERS = tools/rml/build/ps2vk_rml_solid_vert.c tools/rml/build/ps2vk_rml_solid_frag.c
-EE_INCS = -Iinclude
+EE_INCS = -Iinclude -I$(PS2SDK)/ports/include
 EE_WARNFLAGS = -Wall -Wextra
 
 all: $(EE_LIB) shaderc clear triangle cube lighting rain rtt water grass

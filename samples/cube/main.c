@@ -1,8 +1,8 @@
 /*
  * ps2vk cube sample: a spinning, depth-tested cube textured with texture.png,
- * a 256-color PNG read with libpng from host:. It is uploaded once as a
- * PVK_FORMAT_T8 texture (one palette index per texel) with its palette in a
- * 256-entry PVK_FORMAT_CT16 color table, both on the transfer queue, handed
+ * a 256-color PNG read from host: with pvklLoadImage(). It is uploaded once
+ * as a PVK_FORMAT_T8 texture (one palette index per texel) with its palette in
+ * a 256-entry PVK_FORMAT_CT16 color table, both on the transfer queue, handed
  * to the graphics queue with a semaphore and a pair of ownership barriers.
  * The vertices are compact: 16-bit positions and texture coordinates in two
  * vertex bindings of one buffer.
@@ -12,8 +12,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math3d.h>
-
-#include <png.h>
 
 #include "ps2vk.h"
 
@@ -119,73 +117,6 @@ static void build_cube(Position *pos, TexCoord *uv, uint16_t *idx)
     }
 }
 
-typedef struct {
-    uint32_t width, height;
-    uint8_t *indices;      /* PVK_FORMAT_T8 texels */
-    uint16_t palette[256]; /* PVK_FORMAT_CT16 color table entries */
-} Picture;
-
-/* Reads a 256-color PNG into pic; returns 0 after printing why. */
-static int load_png(const char *path, Picture *pic)
-{
-    FILE *f = fopen(path, "rb");
-    png_structp png;
-    png_infop info;
-    png_bytep *rows;
-    png_colorp plte = NULL;
-    int entries = 0;
-    uint32_t w, h, x, y;
-
-    if (!f) {
-        printf("cube: cannot open %s\n", path);
-        return 0;
-    }
-    png = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
-    info = png ? png_create_info_struct(png) : NULL;
-    if (!info || setjmp(png_jmpbuf(png))) {
-        printf("cube: %s is not a PNG libpng can read\n", path);
-        png_destroy_read_struct(&png, info ? &info : NULL, NULL);
-        fclose(f);
-        return 0;
-    }
-    png_init_io(png, f);
-    png_read_info(png, info);
-    if (png_get_color_type(png, info) != PNG_COLOR_TYPE_PALETTE) {
-        printf("cube: %s must be a paletted (256-color) PNG\n", path);
-        png_destroy_read_struct(&png, &info, NULL);
-        fclose(f);
-        return 0;
-    }
-    png_set_packing(png); /* one index per byte */
-    png_read_update_info(png, info);
-    w = png_get_image_width(png, info);
-    h = png_get_image_height(png, info);
-    rows = malloc(h * sizeof(png_bytep));
-    pic->indices = malloc((size_t)w * h);
-    if (!rows || !pic->indices) {
-        printf("cube: out of memory for %s\n", path);
-        png_destroy_read_struct(&png, &info, NULL);
-        fclose(f);
-        return 0;
-    }
-    for (y = 0; y < h; y++)
-        rows[y] = pic->indices + (size_t)y * w;
-    png_read_image(png, rows);
-
-    /* PLTE's 8-bit colors to CT16: 5 bits each, alpha bit set (opaque). */
-    png_get_PLTE(png, info, &plte, &entries);
-    for (x = 0; x < 256; x++) {
-        png_color c = x < (uint32_t)entries ? plte[x] : plte[0];
-        pic->palette[x] = (uint16_t)(0x8000 | (c.blue >> 3) << 10 | (c.green >> 3) << 5 | (c.red >> 3));
-    }
-    free(rows);
-    png_destroy_read_struct(&png, &info, NULL);
-    fclose(f);
-    pic->width  = w;
-    pic->height = h;
-    return 1;
-}
-
 /* Column-major 4x4 matrices: m[col * 4 + row]. */
 /* Vulkan clip space: y points down, depth 0 (near) to 1 (far). */
 static void mat_perspective(float *m, float fovY, float aspect, float near, float far)
@@ -231,12 +162,12 @@ int main(void)
     static TexCoord uvs[24];
     static uint16_t indices[36];
     MATRIX proj;
-    Picture pic;
+    PvklImage pic;
 
     build_cube(positions, uvs, indices);
 
-    if (!load_png(TEXTURE_FILE, &pic))
-        return 1;
+    /* The PNG's indices as T8 texels and its palette as a CT16 color table. */
+    CHECK(pvklLoadImage(TEXTURE_FILE, PVK_FORMAT_T8, PVK_FORMAT_CT16, &pic));
     printf("cube: %s is %ux%u\n", TEXTURE_FILE, (unsigned)pic.width, (unsigned)pic.height);
 
     PvkInstanceCreateInfo instanceInfo = { .applicationName = "cube" };
@@ -287,7 +218,7 @@ int main(void)
     };
     CHECK(pvkAllocateMemory(device, &depthMemoryInfo, &depthMemory));
     CHECK(pvkBindImageMemory(device, depth, depthMemory, 0));
-    PvkImageCreateInfo textureInfo = { .width = pic.width, .height = pic.height, .format = PVK_FORMAT_T8 };
+    PvkImageCreateInfo textureInfo = { .width = pic.width, .height = pic.height, .format = pic.format };
     CHECK(pvkCreateImage(device, &textureInfo, &texture));
     PvkMemoryRequirements textureReq;
     pvkGetImageMemoryRequirements(device, texture, &textureReq);
@@ -297,7 +228,7 @@ int main(void)
     };
     CHECK(pvkAllocateMemory(device, &textureMemoryInfo, &textureMemory));
     CHECK(pvkBindImageMemory(device, texture, textureMemory, 0));
-    PvkImageCreateInfo tableInfo = { .width = 256, .height = 1, .format = PVK_FORMAT_CT16 };
+    PvkImageCreateInfo tableInfo = { .width = pic.colorTableEntries, .height = 1, .format = pic.colorTableFormat };
     CHECK(pvkCreateImage(device, &tableInfo, &colorTable));
     PvkMemoryRequirements colorTableReq;
     pvkGetImageMemoryRequirements(device, colorTable, &colorTableReq);
@@ -350,7 +281,7 @@ int main(void)
     pvkUnmapMemory(device, indexMemory);
 
     /* Staging buffers, as in Vulkan: the T8 indices, then the CT16 color table. */
-    PvkBufferCreateInfo textureBufferInfo = { .size = (size_t)pic.width * pic.height };
+    PvkBufferCreateInfo textureBufferInfo = { .size = pic.texelSize };
     CHECK(pvkCreateBuffer(device, &textureBufferInfo, &textureBuffer));
     PvkMemoryRequirements textureBufferReq;
     pvkGetBufferMemoryRequirements(device, textureBuffer, &textureBufferReq);
@@ -361,10 +292,9 @@ int main(void)
     CHECK(pvkAllocateMemory(device, &textureBufferMemoryInfo, &textureBufferMemory));
     CHECK(pvkBindBufferMemory(device, textureBuffer, textureBufferMemory, 0));
     CHECK(pvkMapMemory(device, textureBufferMemory, 0, textureBufferInfo.size, &mapped));
-    memcpy(mapped, pic.indices, textureBufferInfo.size);
+    memcpy(mapped, pic.texels, pic.texelSize);
     pvkUnmapMemory(device, textureBufferMemory);
-    free(pic.indices);
-    PvkBufferCreateInfo paletteBufferInfo = { .size = sizeof(pic.palette) };
+    PvkBufferCreateInfo paletteBufferInfo = { .size = pic.colorTableSize };
     CHECK(pvkCreateBuffer(device, &paletteBufferInfo, &paletteBuffer));
     PvkMemoryRequirements paletteBufferReq;
     pvkGetBufferMemoryRequirements(device, paletteBuffer, &paletteBufferReq);
@@ -374,8 +304,8 @@ int main(void)
     };
     CHECK(pvkAllocateMemory(device, &paletteBufferMemoryInfo, &paletteBufferMemory));
     CHECK(pvkBindBufferMemory(device, paletteBuffer, paletteBufferMemory, 0));
-    CHECK(pvkMapMemory(device, paletteBufferMemory, 0, sizeof(pic.palette), &mapped));
-    memcpy(mapped, pic.palette, sizeof(pic.palette));
+    CHECK(pvkMapMemory(device, paletteBufferMemory, 0, paletteBufferInfo.size, &mapped));
+    memcpy(mapped, pic.colorTable, pic.colorTableSize);
     pvkUnmapMemory(device, paletteBufferMemory);
 
     CHECK(load_shader(device, "host:build/cube_vert.pvs", &vs));
@@ -500,7 +430,7 @@ int main(void)
     pvkCmdCopyBufferToImage(uploadCmd, textureBuffer, texture, PVK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
     PvkBufferImageCopy tableCopy = {
         .imageSubresource = { .aspectMask = PVK_IMAGE_ASPECT_COLOR_BIT, .mipLevel = 0, .layerCount = 1 },
-        .imageExtent      = { 256, 1, 1 },
+        .imageExtent      = { pic.colorTableEntries, 1, 1 },
     };
     pvkCmdCopyBufferToImage(uploadCmd, paletteBuffer, colorTable, PVK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &tableCopy);
     /* Release: the transfer queue's writes are done; the graphics queue takes the texture and table over.
@@ -535,6 +465,8 @@ int main(void)
         .signalSemaphoreCount = 1, .signalSemaphores = &textureUploaded,
     };
     CHECK(pvkQueueSubmit(transferQueue, 1, &uploadSubmit, NULL));
+    /* The staging buffers hold copies, so the loaded texels can go. */
+    pvklFreeImage(&pic);
 
     /* For a 16:9 TV, which stretches the 640x448 picture to that shape. */
     mat_perspective(proj, 60.0f * 3.14159265f / 180.0f, 16.0f / 9.0f, 0.5f, 10.0f);
