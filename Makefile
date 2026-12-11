@@ -3,13 +3,29 @@
 
 EE_LIB  = lib/libps2vk.a
 EE_OBJS = src/pvk_device.o src/pvk_swapchain.o src/pvk_image.o src/pvk_sampler.o src/pvk_memory.o src/pvk_shader.o \
-          src/pvk_descriptor.o src/pvk_pipeline.o src/pvk_tess.o src/pvk_cmd.o src/pvk_queue.o src/pvk_query.o
+          src/pvk_descriptor.o src/pvk_pipeline.o src/pvk_tess.o src/pvk_cmd.o src/pvk_queue.o src/pvk_query.o \
+          tools/rml/ps2vk_rml.o
+RML_SHADERS = tools/rml/build/ps2vk_rml_solid_vert.c tools/rml/build/ps2vk_rml_solid_frag.c
 EE_INCS = -Iinclude
 EE_WARNFLAGS = -Wall -Wextra
 
 all: $(EE_LIB) shaderc clear triangle cube lighting rain rtt water grass
 
 $(EE_OBJS): include/ps2vk.h include/ps2vk_vu1_layout.h src/pvk_internal.h
+
+tools/rml/ps2vk_rml.o: $(RML_SHADERS)
+
+tools/rml/build/ps2vk_rml_%.spv: tools/rml/ps2vk_rml_%
+	@mkdir -p tools/rml/build
+	glslangValidator -V -g -o $@ $<
+
+tools/rml/build/ps2vk_rml_%_vert.c: tools/rml/build/ps2vk_rml_%.vert.spv | shaderc
+	tools/shaderc/shaderc $< -o tools/rml/build/ps2vk_rml_$*_vert
+	bin2c tools/rml/build/ps2vk_rml_$*_vert.pvs $@ pvkg_$*_vert
+
+tools/rml/build/ps2vk_rml_%_frag.c: tools/rml/build/ps2vk_rml_%.frag.spv | shaderc
+	tools/shaderc/shaderc $< -o tools/rml/build/ps2vk_rml_$*_frag
+	bin2c tools/rml/build/ps2vk_rml_$*_frag.pvs $@ pvkg_$*_frag
 
 shaderc:
 	$(MAKE) -C tools/shaderc
@@ -46,6 +62,7 @@ docs:
 
 clean:
 	rm -f $(EE_LIB) $(EE_OBJS)
+	rm -rf tools/rml/build
 	$(MAKE) -C tools/shaderc clean
 	$(MAKE) -C samples/clear clean
 	$(MAKE) -C samples/triangle clean

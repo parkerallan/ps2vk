@@ -3864,6 +3864,346 @@ PvkResult pvkGetQueryPoolResults(PvkDevice device, PvkQueryPool pool, uint32_t f
 
 /** @} */
 
+/**
+ * @defgroup gui GUI library
+ * @brief A retained-mode GUI: a tree of widgets created once, kept between frames and drawn as GS sprites.
+ *
+ * Declared here, implemented in tools/rml/ps2vk_rml.c on top of the pvk
+ * functions. A context holds the widgets; pvkgEmit() turns the tree into a
+ * draw list of quads grouped into batches and pvkgRecord() records the
+ * batches into a secondary command buffer, which is replayed every frame
+ * and recorded again only after a widget changed.
+ *
+ * Positions and sizes are framebuffer pixels of the context's width and
+ * height, origin at the top left, +y down.
+ * @{
+ */
+
+/** @brief A GUI context: the widget tree, its draw list, and the pipeline and vertex buffer the draw list is drawn with. */
+typedef struct PvkgContext_T *PvkgContext;
+
+/** @brief Most widgets a context can be created for, the root included. */
+#define PVKG_MAX_WIDGETS 4096
+
+/** @brief Most levels of the tree below the root: a child of the root is at depth 1. Layout and emit recurse once per level. */
+#define PVKG_MAX_DEPTH 32
+
+/**
+ * @brief Names one widget of a context.
+ *
+ * Widget 0 is the root: it covers the whole reference screen, is never
+ * drawn, is never destroyed, and is the parent of every widget created
+ * without one. Its handle is index 0, generation 1.
+ *
+ * Every slot of the widget array has a generation, 1 when the slot is first
+ * used. pvkgDestroyWidget() adds 1 to the generation and frees the slot for
+ * the next pvkgCreateWidget(). A handle names a widget only while the
+ * handle's generation is the slot's, so the handle of a destroyed widget
+ * names nothing, also after another widget took the slot. Every function
+ * given a handle that names nothing does nothing; one that returns a value
+ * returns 0.
+ */
+typedef struct PvkgHandle {
+    int32_t  index;      /**< The widget's slot in the context's array, or -1 for no widget. */
+    uint32_t generation; /**< The slot's generation when the handle was made. */
+} PvkgHandle;
+
+/**
+ * @brief The point of a widget that is pinned to the same point of its parent.
+ *
+ * Layout puts the named point of the parent's rectangle and the same named
+ * point of the widget's rectangle on one pixel, then moves the widget by the
+ * (x, y) of pvkgSetPos(). With PVKG_ANCHOR_CENTER and (0, 0) the widget is
+ * centered in its parent; with PVKG_ANCHOR_BOTTOM_RIGHT and (-10, -10) its
+ * bottom-right corner is 10 pixels inside the parent's.
+ *
+ * The value is row × 3 + column of a 3 × 3 grid, so along x the point is at
+ * (value % 3) × 0.5 of the width and along y at (value / 3) × 0.5 of the
+ * height.
+ */
+typedef enum PvkgAnchor {
+    PVKG_ANCHOR_TOP_LEFT     = 0, /**< Top-left corners. The value a new widget has. */
+    PVKG_ANCHOR_TOP          = 1, /**< Middles of the top edges. */
+    PVKG_ANCHOR_TOP_RIGHT    = 2, /**< Top-right corners. */
+    PVKG_ANCHOR_LEFT         = 3, /**< Middles of the left edges. */
+    PVKG_ANCHOR_CENTER       = 4, /**< Centers. */
+    PVKG_ANCHOR_RIGHT        = 5, /**< Middles of the right edges. */
+    PVKG_ANCHOR_BOTTOM_LEFT  = 6, /**< Bottom-left corners. */
+    PVKG_ANCHOR_BOTTOM       = 7, /**< Middles of the bottom edges. */
+    PVKG_ANCHOR_BOTTOM_RIGHT = 8  /**< Bottom-right corners. */
+} PvkgAnchor;
+
+/** @brief A widget's rectangle after layout, in framebuffer pixels. */
+typedef struct PvkgRect {
+    float x0; /**< Left edge. */
+    float y0; /**< Top edge. */
+    float x1; /**< Right edge. */
+    float y1; /**< Bottom edge. */
+} PvkgRect;
+
+/** @brief What a widget is. */
+typedef enum PvkgWidgetKind {
+    PVKG_WIDGET_KIND_PANEL = 0 /**< A rectangle filled with the widget's color. */
+} PvkgWidgetKind;
+
+/** @brief What the GS does with a quad of the draw list. */
+typedef enum PvkgQuadKind {
+    PVKG_QUAD_KIND_SOLID = 0 /**< An untextured sprite in the quad's color. */
+} PvkgQuadKind;
+
+/** @brief One rectangle of the draw list, in framebuffer pixels. */
+typedef struct PvkgQuad {
+    float        x0;        /**< Left edge. */
+    float        y0;        /**< Top edge. */
+    float        x1;        /**< Right edge; the GS draws up to, not including, the pixel there. */
+    float        y1;        /**< Bottom edge; the GS draws up to, not including, the line there. */
+    float        u0;        /**< Texture coordinate at the left edge. Not read for PVKG_QUAD_KIND_SOLID. */
+    float        v0;        /**< Texture coordinate at the top edge. */
+    float        u1;        /**< Texture coordinate at the right edge. */
+    float        v1;        /**< Texture coordinate at the bottom edge. */
+    float        rgba[4];   /**< Red, green, blue, alpha, each 0 to 1. */
+    PvkgQuadKind kind;      /**< How the quad is drawn. */
+    int32_t      textureId; /**< -1: nothing to sample. */
+} PvkgQuad;
+
+/**
+ * @brief A run of quads drawn by one pvkCmdDraw().
+ *
+ * Quads next to each other in the draw list that have the same kind, the
+ * same texture and the same color form one batch. Only neighbors merge, so
+ * the drawing order never changes.
+ */
+typedef struct PvkgBatch {
+    uint32_t     first;     /**< Index of the batch's first quad in PvkgDrawList::quads. */
+    uint32_t     count;     /**< Number of quads in the batch. */
+    PvkgQuadKind kind;      /**< Kind of every quad in the batch. */
+    int32_t      textureId; /**< Texture of every quad in the batch. */
+    float        rgba[4];   /**< Color of every quad in the batch. */
+} PvkgBatch;
+
+/**
+ * @brief The quads of one pvkgEmit(), in the order they are drawn, and their batches.
+ *
+ * Back to front: the tree walked depth first, a parent before its children
+ * and the children of one parent in the order they were created.
+ */
+typedef struct PvkgDrawList {
+    const PvkgQuad  *quads;      /**< The quads; owned by the context, overwritten by the next pvkgEmit(). */
+    uint32_t         quadCount;  /**< Number of entries in quads. */
+    const PvkgBatch *batches;    /**< The batches, covering every quad once, in order; owned by the context. */
+    uint32_t         batchCount; /**< Number of entries in batches. */
+} PvkgDrawList;
+
+/**
+ * @brief Parameters for pvkgCreateContext().
+ *
+ * width and height are the reference space every widget is placed in: the
+ * extent of the swapchain the GUI is drawn into, for example 640 × 448. The
+ * two attachment formats are those of the pvkCmdBeginRendering() the GUI's
+ * command buffer is executed in; the GUI neither tests nor writes depth or
+ * stencil.
+ */
+typedef struct PvkgContextCreateInfo {
+    PvkPhysicalDevice physicalDevice;          /**< The device's physical device; its memory types are searched for the vertex buffer's EE RAM. */
+    uint32_t          width;                   /**< Width of the reference space in pixels. */
+    uint32_t          height;                  /**< Height of the reference space in pixels. */
+    uint32_t          maxWidgets;              /**< Size of the widget array, the root included: 2 to PVKG_MAX_WIDGETS. */
+    uint32_t          maxQuads;                /**< Most quads one draw list holds; 0 = maxWidgets. The vertex buffer takes 64 bytes of EE RAM per quad. */
+    PvkFormat         depthAttachmentFormat;   /**< Format of the depth attachment the GUI is drawn with, or PVK_FORMAT_UNDEFINED for none. */
+    PvkFormat         stencilAttachmentFormat; /**< Format of the stencil attachment the GUI is drawn with, or PVK_FORMAT_UNDEFINED for none. */
+} PvkgContextCreateInfo;
+
+/**
+ * @brief Creates a GUI context holding only the root widget.
+ *
+ * Allocates the widget array and the quad array in EE RAM, a vertex buffer
+ * of 2 vertices per quad, and a pipeline that draws
+ * PVK_PRIMITIVE_TOPOLOGY_SPRITE_LIST with source-alpha blending, no depth
+ * test and no depth write. The pipeline's two shaders are built into the
+ * library.
+ *
+ * @param device The device.
+ * @param info Reference space, array sizes and attachment formats.
+ * @param[out] context The new context.
+ * @return PVK_SUCCESS; PVK_ERROR_VALIDATION_FAILED for a zero width or
+ *         height or a maxWidgets outside 2 to PVKG_MAX_WIDGETS;
+ *         PVK_ERROR_OUT_OF_HOST_MEMORY; or what creating the pipeline or
+ *         the vertex buffer returned.
+ */
+PvkResult pvkgCreateContext(PvkDevice device, const PvkgContextCreateInfo *info, PvkgContext *context);
+
+/**
+ * @brief Destroys a context, its widgets, its pipeline and its vertex buffer.
+ * @param device The device.
+ * @param context The context, or NULL; no submitted command buffer may still run a command buffer pvkgRecord() recorded from the context.
+ */
+void pvkgDestroyContext(PvkDevice device, PvkgContext context);
+
+/**
+ * @brief Creates a widget as the last child of a parent.
+ *
+ * The new widget is anchored at its parent's top-left corner with no
+ * offset, 100 × 100 pixels, opaque white. It is drawn after its parent and
+ * after the children its parent already has, so on top of them.
+ *
+ * @param context The context.
+ * @param kind What the widget is.
+ * @param parent The parent; a handle that names no widget makes the widget a child of the root.
+ * @return The widget's handle, or a handle with index -1 when no slot of the
+ *         widget array is free or the widget would be deeper than
+ *         PVKG_MAX_DEPTH.
+ */
+PvkgHandle pvkgCreateWidget(PvkgContext context, PvkgWidgetKind kind, PvkgHandle parent);
+
+/**
+ * @brief Destroys a widget and every widget below it in the tree.
+ *
+ * Each destroyed widget's slot is freed and its handles go stale, see
+ * PvkgHandle. The slot freed last is the first one pvkgCreateWidget() takes
+ * again.
+ *
+ * @param context The context.
+ * @param widget The widget; the root is not destroyed.
+ */
+void pvkgDestroyWidget(PvkgContext context, PvkgHandle widget);
+
+/**
+ * @brief Tells whether a handle still names a widget.
+ * @param context The context.
+ * @param widget The handle.
+ * @return 1 when the handle names a widget, 0 when the widget was destroyed or the handle never named one.
+ */
+int pvkgWidgetAlive(PvkgContext context, PvkgHandle widget);
+
+/**
+ * @brief Sets the point of a widget that is pinned to its parent. Marks the layout dirty.
+ * @param context The context.
+ * @param widget The widget.
+ * @param anchor The point; a value that is no PvkgAnchor changes nothing.
+ */
+void pvkgSetAnchor(PvkgContext context, PvkgHandle widget, PvkgAnchor anchor);
+
+/**
+ * @brief Sets how far a widget is moved from the place its anchor gives it. Marks the layout dirty.
+ * @param context The context.
+ * @param widget The widget.
+ * @param x Pixels to the right; negative moves left.
+ * @param y Pixels down; negative moves up.
+ */
+void pvkgSetPos(PvkgContext context, PvkgHandle widget, float x, float y);
+
+/**
+ * @brief Sets a widget's size. Marks the layout dirty.
+ * @param context The context.
+ * @param widget The widget.
+ * @param width Width in pixels; a widget with no width draws nothing.
+ * @param height Height in pixels; a widget with no height draws nothing.
+ */
+void pvkgSetSize(PvkgContext context, PvkgHandle widget, float width, float height);
+
+/**
+ * @brief Works out every widget's rectangle, if the layout is dirty.
+ *
+ * Walks the tree from the root, whose rectangle is the reference space, and
+ * places each widget against its parent's rectangle as PvkgAnchor
+ * describes. pvkgCreateWidget(), pvkgDestroyWidget(), pvkgSetAnchor(),
+ * pvkgSetPos() and pvkgSetSize() mark the layout dirty; with a clean layout
+ * the call does nothing. pvkgGetRect(), pvkgEmit() and pvkgRecord() call
+ * it themselves.
+ *
+ * @param context The context.
+ */
+void pvkgSolveLayout(PvkgContext context);
+
+/**
+ * @brief Returns a widget's rectangle, solving the layout first if it is dirty.
+ * @param context The context.
+ * @param widget The widget.
+ * @return The rectangle; all zeros for a handle that names no widget.
+ */
+PvkgRect pvkgGetRect(PvkgContext context, PvkgHandle widget);
+
+/**
+ * @brief Shows or hides a widget.
+ *
+ * pvkgEmit() skips a hidden widget and every widget below it in the tree,
+ * whatever their own flags say. The layout still places hidden widgets.
+ *
+ * @param context The context.
+ * @param widget The widget.
+ * @param visible Nonzero to show, 0 to hide. A new widget is shown.
+ */
+void pvkgSetVisible(PvkgContext context, PvkgHandle widget, int visible);
+
+/**
+ * @brief Returns a widget's own visible flag.
+ * @param context The context.
+ * @param widget The widget.
+ * @return 1 when the widget's flag is set, also when a hidden parent keeps the widget off the screen; 0 when the flag is clear or the handle names no widget.
+ */
+int pvkgGetVisible(PvkgContext context, PvkgHandle widget);
+
+/**
+ * @brief Sets a widget's color: a panel's fill.
+ * @param context The context.
+ * @param widget The widget.
+ * @param r Red, 0 to 1.
+ * @param g Green, 0 to 1.
+ * @param b Blue, 0 to 1.
+ * @param a Alpha, 0 to 1: how much of the color replaces the pixels behind the widget. A panel with alpha 0 draws nothing.
+ */
+void pvkgSetColor(PvkgContext context, PvkgHandle widget, float r, float g, float b, float a);
+
+/**
+ * @brief Builds the draw list from the widget tree.
+ *
+ * Calls pvkgSolveLayout(), then walks the tree from the root, skipping
+ * each hidden widget with its subtree, and adds one quad per panel that
+ * has a size and a nonzero alpha. Quads past
+ * PvkgContextCreateInfo::maxQuads are dropped. The quads are then grouped
+ * into batches, see PvkgBatch.
+ *
+ * @param context The context.
+ * @return The draw list, owned by the context and valid until the next pvkgEmit() or pvkgRecord().
+ */
+const PvkgDrawList *pvkgEmit(PvkgContext context);
+
+/**
+ * @brief Records the GUI into a secondary command buffer, unless the command buffer already holds the GUI as it is.
+ *
+ * The context remembers the command buffer it recorded last and whether a
+ * widget changed since: pvkgCreateWidget(), pvkgDestroyWidget() and every
+ * pvkgSet function given a handle that names a widget count as a change,
+ * also when the value set is the one the widget had. Called with that same
+ * command buffer and no change, pvkgRecord() returns PVK_SUCCESS at once:
+ * no pvkgEmit(), no vertex written, the recording untouched. So the
+ * application calls pvkgRecord() every frame and executes @p cmd every
+ * frame, and the GUI is recorded again only in a frame after a change.
+ *
+ * Otherwise it calls pvkgEmit(), writes 2 vertices per quad into the
+ * context's vertex buffer, then begins @p cmd with
+ * PVK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT and the context's
+ * attachment formats, binds the pipeline and the vertex buffer, records one
+ * pvkCmdDraw() per batch, of 2 vertices per quad, and ends @p cmd. The
+ * application runs @p cmd with pvkCmdExecuteCommands() inside a
+ * pvkCmdBeginRendering() that has
+ * PVK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT.
+ *
+ * The draws read the vertex buffer when the chain runs, not when it is
+ * recorded: a submission that executes an earlier recording of the context
+ * must have finished (pvkWaitForFences()) before a call that records. A
+ * pvkResetCommandPool() of the pool of @p cmd discards the recording
+ * without the context knowing; record into another command buffer after
+ * one, or change a widget.
+ *
+ * @param context The context.
+ * @param cmd A secondary command buffer that is not recording. When it is recorded more than once, its pool needs PVK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT and should hold no other command buffer: a recording that is not the pool's topmost takes new space from the pool every time.
+ * @return PVK_SUCCESS, or what pvkMapMemory(), pvkBeginCommandBuffer() or pvkEndCommandBuffer() returned.
+ */
+PvkResult pvkgRecord(PvkgContext context, PvkCommandBuffer cmd);
+
+/** @} */
+
 #ifdef __cplusplus
 }
 #endif
