@@ -8,6 +8,52 @@
 #include "ps2vk.h"
 #include "pvk_internal.h"
 
+PvkResult pvklLoadShader(PvkDevice device, const char *path, PvkShaderModule *module)
+{
+    PvkShaderModuleCreateInfo info = { .sType = PVK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+    FILE *f;
+    uint32_t *code;
+    long size;
+    PvkResult res;
+
+    if (!device || !path || !module) {
+        pvk_error("pvklLoadShader: device, path and module must not be NULL\n");
+        return PVK_ERROR_VALIDATION_FAILED;
+    }
+    *module = NULL;
+    f = fopen(path, "rb");
+    if (!f) {
+        pvk_error("pvklLoadShader: cannot open %s\n", path);
+        return PVK_ERROR_INITIALIZATION_FAILED;
+    }
+    fseek(f, 0, SEEK_END);
+    size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (size <= 0) {
+        pvk_error("pvklLoadShader: %s is empty\n", path);
+        fclose(f);
+        return PVK_ERROR_INVALID_SHADER;
+    }
+    code = malloc((size_t)size);
+    if (!code) {
+        pvk_error("pvklLoadShader: out of memory for %s (%ld bytes)\n", path, size);
+        fclose(f);
+        return PVK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    if (fread(code, 1, (size_t)size, f) != (size_t)size) {
+        pvk_error("pvklLoadShader: cannot read %s\n", path);
+        fclose(f);
+        free(code);
+        return PVK_ERROR_INITIALIZATION_FAILED;
+    }
+    fclose(f);
+    info.codeSize = (size_t)size;
+    info.pCode    = code;
+    res = pvkCreateShaderModule(device, &info, module);
+    free(code); /* the module keeps its own copy */
+    return res;
+}
+
 /* 8-bit alpha to the GS's: 255 becomes 0x80. */
 static uint32_t gs_alpha(uint32_t a)
 {

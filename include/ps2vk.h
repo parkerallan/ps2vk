@@ -3887,6 +3887,23 @@ PvkResult pvkGetQueryPoolResults(PvkDevice device, PvkQueryPool pool, uint32_t f
  * @{
  */
 
+/**
+ * @brief Reads a .pvs file compiled by tools/shaderc into EE RAM and creates a shader module from the file's bytes.
+ *
+ * Calls pvkCreateShaderModule() with the whole file as pCode and frees the
+ * bytes afterwards: the module keeps its own copy of the shader.
+ *
+ * @param device The device.
+ * @param path   File name with its device, see @ref paths.
+ * @param[out] module The new shader module; NULL on failure. Destroyed with pvkDestroyShaderModule().
+ * @return PVK_SUCCESS; PVK_ERROR_INITIALIZATION_FAILED when the file cannot be
+ *         opened or read; PVK_ERROR_INVALID_SHADER for an empty file or bytes
+ *         pvkCreateShaderModule() rejects; PVK_ERROR_OUT_OF_HOST_MEMORY; or
+ *         PVK_ERROR_VALIDATION_FAILED for a NULL argument. The reason is
+ *         printed.
+ */
+PvkResult pvklLoadShader(PvkDevice device, const char *path, PvkShaderModule *module);
+
 /** @brief A PNG read by pvklLoadImage(): the texels of a texture and, for image formats PVK_FORMAT_T8 and PVK_FORMAT_T4, the texture's color table. */
 typedef struct PvklImage {
     uint32_t  width;             /**< Width of the texture in texels. */

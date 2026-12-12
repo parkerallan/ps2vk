@@ -8,7 +8,7 @@ EE_BIN  = triangle.elf
 EE_OBJS = main.o
 SHADERS = build/tri_vert.pvs build/tri_frag.pvs
 EE_INCS = -I$(PS2VK)/include
-EE_LIBS = -L$(PS2VK)/lib -lps2vk -ldraw -lgraph -lpacket2 -ldma -lm
+EE_LIBS = -L$(PS2VK)/lib -L$(PS2SDK)/ports/lib -lps2vk -ldraw -lgraph -lpacket2 -ldma -lpng -lz -lm
 EE_WARNFLAGS = -Wall -Wextra
 
 all: $(EE_BIN) $(SHADERS)

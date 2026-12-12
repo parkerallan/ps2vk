@@ -31,40 +31,6 @@
         }                                                                 \
     } while (0)
 
-/* Reads a .pvs file compiled by ps2vk-shaderc and creates a shader module from its bytes. */
-static PvkResult load_shader(PvkDevice device, const char *path, PvkShaderModule *module)
-{
-    FILE *f = fopen(path, "rb");
-    uint32_t *code = NULL;
-    long size = 0;
-    PvkResult res;
-
-    if (f) {
-        fseek(f, 0, SEEK_END);
-        size = ftell(f);
-        fseek(f, 0, SEEK_SET);
-        code = size > 0 ? malloc((size_t)size) : NULL;
-        if (code && fread(code, 1, (size_t)size, f) != (size_t)size) {
-            free(code);
-            code = NULL;
-        }
-        fclose(f);
-    }
-    if (!code) {
-        printf("cannot read %s\n", path);
-        return PVK_ERROR_INVALID_SHADER;
-    }
-
-    PvkShaderModuleCreateInfo info = {
-        .sType    = PVK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-        .codeSize = (size_t)size,
-        .pCode    = code,
-    };
-    res = pvkCreateShaderModule(device, &info, module);
-    free(code); /* the module keeps its own copy */
-    return res;
-}
-
 /* The first memory type allowed by typeBits that has every flag in flags. */
 static uint32_t memory_type(PvkPhysicalDevice physicalDevice, uint32_t typeBits, uint32_t flags)
 {
@@ -297,9 +263,9 @@ int main(void)
     PvkPipelineLayoutCreateInfo backdropLayoutInfo = { .setLayoutCount = 0 };
     CHECK(pvkCreatePipelineLayout(device, &backdropLayoutInfo, &backdropLayout));
 
-    CHECK(load_shader(device, "host:build/grass_mesh.pvs", &grassMs));
-    CHECK(load_shader(device, "host:build/grass_frag.pvs", &colorFs));
-    CHECK(load_shader(device, "host:build/backdrop_vert.pvs", &backdropVs));
+    CHECK(pvklLoadShader(device, "host:build/grass_mesh.pvs", &grassMs));
+    CHECK(pvklLoadShader(device, "host:build/grass_frag.pvs", &colorFs));
+    CHECK(pvklLoadShader(device, "host:build/backdrop_vert.pvs", &backdropVs));
 
     /* The grass pipeline: a mesh stage where a vertex stage would be, so it has no vertex
      * bindings, attributes or topology; the mesh shader says it outputs triangles. */

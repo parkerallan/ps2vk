@@ -8,7 +8,7 @@ EE_BIN  = water.elf
 EE_OBJS = main.o
 SHADERS = build/water_comp.pvs build/water_vert.pvs build/water_frag.pvs
 EE_INCS = -I$(PS2VK)/include
-EE_LIBS = -L$(PS2VK)/lib -lps2vk -ldraw -lgraph -lpacket2 -ldma -lmath3d -lm
+EE_LIBS = -L$(PS2VK)/lib -L$(PS2SDK)/ports/lib -lps2vk -ldraw -lgraph -lpacket2 -ldma -lpng -lz -lmath3d -lm
 EE_WARNFLAGS = -Wall -Wextra
 
 all: $(EE_BIN) $(SHADERS)
