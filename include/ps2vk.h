@@ -3933,9 +3933,9 @@ typedef struct PvklImage {
     uint32_t  width;             /**< Width of the texture in texels. */
     uint32_t  height;            /**< Height of the texture in texels. */
     PvkFormat format;            /**< Image format of the texture. */
-    void     *texels;            /**< The texels, top row first, as pvkCmdCopyBufferToImage() reads them. Freed by pvklFreeImage(). */
+    void     *texels;            /**< The texels, top row first, as pvkCmdCopyBufferToImage() reads them: level 0, followed by levels 1 and up after pvklGenerateMipmaps(). Freed by pvklFreeImage(). */
     size_t    texelSize;         /**< Bytes at @c texels. */
-    uint32_t  rowBytes;          /**< Bytes of one row of @c texels. */
+    uint32_t  rowBytes;          /**< Bytes of one row of level 0 in @c texels. */
     PvkFormat colorTableFormat;  /**< Color table format; PVK_FORMAT_UNDEFINED when the texture has no color table. */
     uint32_t  colorTableEntries; /**< Width of the color table: 256 or 16 colors; 0 when the texture has no color table. */
     size_t    colorTableSize;    /**< Bytes of @c colorTable in use. */
@@ -3991,6 +3991,67 @@ PvkResult pvklLoadImage(const char *path, PvkFormat format, PvkFormat colorTable
  * buffer. A NULL @p image or one already freed is ignored.
  */
 void pvklFreeImage(PvklImage *image);
+
+/**
+ * @brief Computes mip levels 1 and up of an image read by pvklLoadImage() on the EE and appends them to the image's texels.
+ *
+ * The GS samples mip levels and has no operation that computes one, so the
+ * EE computes them. Level n is the image's width and height shifted right
+ * by n, and each texel of level n is made from the 2×2 texels of level n − 1
+ * that cover it.
+ *
+ * | Image format | Texel of level n, from the 2×2 texels of level n − 1 |
+ * | --- | --- |
+ * | PVK_FORMAT_CT32 | Red, green, blue and alpha: each the average of the four, rounded to nearest. |
+ * | PVK_FORMAT_CT24 | Red, green and blue: each the average of the four, rounded to nearest. |
+ * | PVK_FORMAT_CT16 | Red, green and blue: each the average of the four 5-bit values, rounded to nearest. The alpha bit is set when two or more of the four alpha bits are set. |
+ * | PVK_FORMAT_T8 | The four colors are read from the color table and averaged; the texel is the color number, 0..255, of the color in the color table nearest to that average. |
+ * | PVK_FORMAT_T4 | The four colors are read from the color table and averaged; the texel is the color number, 0..15, of the color in the color table nearest to that average. |
+ *
+ * The GS reads every level of a texture through one color table, so the
+ * color table is unchanged.
+ *
+ * | Member of @p image | After pvklGenerateMipmaps() |
+ * | --- | --- |
+ * | texels | Reallocated: level 0, then level 1, up to level @p mipLevels − 1, back to back. Each level starts at a multiple of 16 bytes. |
+ * | texelSize | Bytes of all the levels together. |
+ * | width, height, rowBytes | Unchanged: the width, height and row bytes of level 0. |
+ * | format, colorTableFormat, colorTableEntries, colorTableSize, colorTable | Unchanged. |
+ *
+ * | Member of regions[n] | Value |
+ * | --- | --- |
+ * | bufferOffset | Byte offset of level n in @c texels. |
+ * | bufferRowLength, bufferImageHeight | 0 |
+ * | imageSubresource | aspectMask PVK_IMAGE_ASPECT_COLOR_BIT, mipLevel n, baseArrayLayer 0, layerCount 1 |
+ * | imageOffset | 0, 0, 0 |
+ * | imageExtent | width >> n, height >> n, 1 |
+ *
+ * | Level 0 | Largest @p mipLevels |
+ * | --- | --- |
+ * | 1024 or 512 on its shorter side | 7, PVK_MAX_MIP_LEVELS |
+ * | 256 | 6 |
+ * | 128 | 5 |
+ * | 64 | 4 |
+ * | 32 | 3 |
+ * | 16 | 2 |
+ * | 8 | 1 |
+ *
+ * pvklGenerateMipmaps() calls no pvk function. The application creates the
+ * image with @p mipLevels in PvkImageCreateInfo::mipLevels, copies
+ * @c texelSize bytes of @c texels to the start of a buffer, and passes
+ * @p regions with regionCount @p mipLevels to pvkCmdCopyBufferToImage().
+ *
+ * @param image     An image holding level 0 alone, as pvklLoadImage() returns it; unchanged on failure.
+ * @param mipLevels Number of levels in @c texels afterwards, level 0 included: 1 to PVK_MAX_MIP_LEVELS, with the last level at least 8 texels on each side.
+ * @param[out] regions An array of @p mipLevels elements; regions[n] is filled in for level n. Unchanged on failure.
+ * @return PVK_SUCCESS; PVK_ERROR_OUT_OF_HOST_MEMORY; or
+ *         PVK_ERROR_VALIDATION_FAILED for a NULL argument, an image without
+ *         texels, an image that already holds more than level 0, an indexed
+ *         image format without its color table, @p mipLevels 0 or above
+ *         PVK_MAX_MIP_LEVELS, or a last level smaller than 8 texels on a
+ *         side. The reason is printed.
+ */
+PvkResult pvklGenerateMipmaps(PvklImage *image, uint32_t mipLevels, PvkBufferImageCopy *regions);
 
 /** @} */
 

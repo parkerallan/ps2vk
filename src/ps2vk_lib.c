@@ -269,3 +269,200 @@ void pvklFreeImage(PvklImage *image)
     free(image->texels);
     memset(image, 0, sizeof(*image));
 }
+
+/* Bytes of one row of a level w texels wide. */
+static uint32_t row_bytes(PvkFormat format, uint32_t w)
+{
+    switch (format) {
+    case PVK_FORMAT_T4:   return w / 2;
+    case PVK_FORMAT_T8:   return w;
+    case PVK_FORMAT_CT16: return w * 2;
+    case PVK_FORMAT_CT24: return w * 3;
+    default:              return w * 4;
+    }
+}
+
+/* A CT16 texel as red, green, blue (5 bits each) and the alpha bit. */
+static void ct16_split(uint16_t c, uint32_t *v)
+{
+    v[0] = c & 31;
+    v[1] = (c >> 5) & 31;
+    v[2] = (c >> 10) & 31;
+    v[3] = c >> 15;
+}
+
+/* Color number i of the image's color table as 8-bit red, green, blue and GS alpha (0..0x80). */
+static void table_color(const PvklImage *image, uint32_t i, uint32_t *v)
+{
+    if (image->colorTableFormat == PVK_FORMAT_CT16) {
+        uint16_t c;
+        memcpy(&c, image->colorTable + i * 2, 2);
+        ct16_split(c, v);
+        v[0] <<= 3; v[1] <<= 3; v[2] <<= 3; v[3] <<= 7;
+    } else {
+        for (int k = 0; k < 4; k++)
+            v[k] = image->colorTable[i * 4 + k];
+    }
+}
+
+/* Color number of an indexed texel. */
+static uint32_t get_index(PvkFormat format, const uint8_t *row, uint32_t x)
+{
+    if (format == PVK_FORMAT_T4)
+        return (row[x / 2] >> (x & 1) * 4) & 15;
+    return row[x];
+}
+
+/* The average of the four colors a, b, c, d as the number of the nearest color in the table. */
+static uint32_t nearest_color(const uint32_t (*table)[4], uint32_t entries, uint32_t a, uint32_t b, uint32_t c, uint32_t d)
+{
+    uint32_t best = 0, bestDist = ~0u;
+    int32_t avg[4];
+
+    if (a == b && a == c && a == d)
+        return a;
+    for (int k = 0; k < 4; k++)
+        avg[k] = (int32_t)((table[a][k] + table[b][k] + table[c][k] + table[d][k] + 2) / 4);
+    for (uint32_t i = 0; i < entries; i++) {
+        uint32_t dist = 0;
+        for (int k = 0; k < 4; k++) {
+            int32_t diff = (int32_t)table[i][k] - avg[k];
+            dist += (uint32_t)(diff * diff);
+        }
+        if (dist < bestDist) {
+            bestDist = dist;
+            best = i;
+        }
+    }
+    return best;
+}
+
+/* Writes a level w by h from the level above it: each texel from the 2x2 texels over it. */
+static void halve_level(const PvklImage *image, const uint32_t (*table)[4], const uint8_t *src, uint8_t *dst,
+                        uint32_t w, uint32_t h)
+{
+    PvkFormat format = image->format;
+    uint32_t srcRow = row_bytes(format, w * 2), dstRow = row_bytes(format, w);
+
+    for (uint32_t y = 0; y < h; y++) {
+        const uint8_t *s0 = src + (size_t)(y * 2) * srcRow, *s1 = s0 + srcRow;
+        uint8_t *d = dst + (size_t)y * dstRow;
+
+        for (uint32_t x = 0; x < w; x++) {
+            switch (format) {
+            case PVK_FORMAT_T4: {
+                uint32_t i = nearest_color(table, image->colorTableEntries,
+                                           get_index(format, s0, x * 2), get_index(format, s0, x * 2 + 1),
+                                           get_index(format, s1, x * 2), get_index(format, s1, x * 2 + 1));
+                /* two indices per byte, the first in the low 4 bits */
+                d[x / 2] = (uint8_t)(x & 1 ? d[x / 2] | i << 4 : i);
+                break;
+            }
+            case PVK_FORMAT_T8:
+                d[x] = (uint8_t)nearest_color(table, image->colorTableEntries, s0[x * 2], s0[x * 2 + 1],
+                                              s1[x * 2], s1[x * 2 + 1]);
+                break;
+            case PVK_FORMAT_CT16: {
+                uint32_t sum[4] = { 0, 0, 0, 0 }, v[4];
+                uint16_t c;
+                for (int k = 0; k < 4; k++) {
+                    memcpy(&c, (k < 2 ? s0 : s1) + (x * 2 + (k & 1)) * 2, 2);
+                    ct16_split(c, v);
+                    sum[0] += v[0]; sum[1] += v[1]; sum[2] += v[2]; sum[3] += v[3];
+                }
+                /* the alpha bit is set when two or more of the four are */
+                c = (uint16_t)((sum[3] >= 2 ? 0x8000 : 0) | ((sum[2] + 2) / 4) << 10 | ((sum[1] + 2) / 4) << 5 |
+                               ((sum[0] + 2) / 4));
+                memcpy(d + x * 2, &c, 2);
+                break;
+            }
+            default: { /* PVK_FORMAT_CT24 and PVK_FORMAT_CT32: one byte per channel */
+                uint32_t n = format == PVK_FORMAT_CT24 ? 3 : 4;
+                for (uint32_t k = 0; k < n; k++)
+                    d[x * n + k] = (uint8_t)((s0[x * 2 * n + k] + s0[(x * 2 + 1) * n + k] +
+                                              s1[x * 2 * n + k] + s1[(x * 2 + 1) * n + k] + 2) / 4);
+                break;
+            }
+            }
+        }
+    }
+}
+
+PvkResult pvklGenerateMipmaps(PvklImage *image, uint32_t mipLevels, PvkBufferImageCopy *regions)
+{
+    uint32_t (*table)[4] = NULL;
+    uint8_t *texels;
+    size_t total = 0, offset = 0;
+    int indexed;
+
+    if (!image || !regions || !image->texels) {
+        pvk_error("pvklGenerateMipmaps: image, its texels and regions must not be NULL\n");
+        return PVK_ERROR_VALIDATION_FAILED;
+    }
+    if (image->format != PVK_FORMAT_CT32 && image->format != PVK_FORMAT_CT24 && image->format != PVK_FORMAT_CT16 &&
+        image->format != PVK_FORMAT_T8 && image->format != PVK_FORMAT_T4) {
+        pvk_error("pvklGenerateMipmaps: the image format must be PVK_FORMAT_CT32/CT24/CT16/T8/T4\n");
+        return PVK_ERROR_VALIDATION_FAILED;
+    }
+    indexed = image->format == PVK_FORMAT_T8 || image->format == PVK_FORMAT_T4;
+    if (indexed && ((image->colorTableFormat != PVK_FORMAT_CT32 && image->colorTableFormat != PVK_FORMAT_CT16) ||
+                    image->colorTableEntries != (image->format == PVK_FORMAT_T4 ? 16u : 256u))) {
+        pvk_error("pvklGenerateMipmaps: a PVK_FORMAT_T8 or PVK_FORMAT_T4 image needs its color table\n");
+        return PVK_ERROR_VALIDATION_FAILED;
+    }
+    if (image->texelSize != (size_t)row_bytes(image->format, image->width) * image->height) {
+        pvk_error("pvklGenerateMipmaps: the image must hold level 0 alone (%ux%u)\n",
+                  (unsigned)image->width, (unsigned)image->height);
+        return PVK_ERROR_VALIDATION_FAILED;
+    }
+    if (mipLevels < 1 || mipLevels > PVK_MAX_MIP_LEVELS) {
+        pvk_error("pvklGenerateMipmaps: mipLevels is %u; must be 1 to %u\n", (unsigned)mipLevels, (unsigned)PVK_MAX_MIP_LEVELS);
+        return PVK_ERROR_VALIDATION_FAILED;
+    }
+    if ((image->width >> (mipLevels - 1)) < 8 || (image->height >> (mipLevels - 1)) < 8) {
+        pvk_error("pvklGenerateMipmaps: level %u of a %ux%u image is smaller than 8 texels on a side\n",
+                  (unsigned)(mipLevels - 1), (unsigned)image->width, (unsigned)image->height);
+        return PVK_ERROR_VALIDATION_FAILED;
+    }
+
+    for (uint32_t n = 0; n < mipLevels; n++)
+        total += (size_t)row_bytes(image->format, image->width >> n) * (image->height >> n);
+    if (indexed) {
+        table = malloc(image->colorTableEntries * sizeof(*table));
+        if (!table) {
+            pvk_error("pvklGenerateMipmaps: out of memory\n");
+            return PVK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        for (uint32_t i = 0; i < image->colorTableEntries; i++)
+            table_color(image, i, table[i]);
+    }
+    /* A failed realloc leaves the old block as it was. */
+    texels = realloc(image->texels, total);
+    if (!texels) {
+        pvk_error("pvklGenerateMipmaps: out of memory for %u levels (%u bytes)\n", (unsigned)mipLevels, (unsigned)total);
+        free(table);
+        return PVK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+
+    /* Every level's bytes are a multiple of 16, so the levels sit back to back. */
+    for (uint32_t n = 0; n < mipLevels; n++) {
+        uint32_t w = image->width >> n, h = image->height >> n;
+        size_t size = (size_t)row_bytes(image->format, w) * h;
+
+        if (n > 0)
+            halve_level(image, (const uint32_t (*)[4])table, texels + offset - size * 4, texels + offset, w, h);
+        memset(&regions[n], 0, sizeof(regions[n]));
+        regions[n].bufferOffset                = offset;
+        regions[n].imageSubresource.aspectMask = PVK_IMAGE_ASPECT_COLOR_BIT;
+        regions[n].imageSubresource.mipLevel   = n;
+        regions[n].imageSubresource.layerCount = 1;
+        regions[n].imageExtent.width           = w;
+        regions[n].imageExtent.height          = h;
+        regions[n].imageExtent.depth           = 1;
+        offset += size;
+    }
+    free(table);
+    image->texels    = texels;
+    image->texelSize = total;
+    return PVK_SUCCESS;
+}
