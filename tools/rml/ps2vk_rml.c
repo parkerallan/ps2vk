@@ -1,4 +1,5 @@
 /* ps2vk retained mode GUI library: widget tree, draw list and its recording. */
+#include <libpad.h>
 #include <malloc.h>
 #include <math.h>
 #include <stdio.h>
@@ -12,6 +13,12 @@
 #include "build/ps2vk_rml_image_frag.c"
 
 #define ROOT 0
+
+#define STICK_DEADZONE    0.55f
+#define NAV_INITIAL_DELAY 0.36f
+#define NAV_REPEAT_DELAY  0.11f
+
+enum { NAV_NONE = -1, NAV_UP, NAV_DOWN, NAV_LEFT, NAV_RIGHT };
 
 typedef struct Widget {
     uint32_t generation;
@@ -30,6 +37,8 @@ typedef struct Widget {
     float    fontSize;
     int32_t  alignH, alignV;
     int32_t  wrap;
+    int32_t  enabled, focusable;
+    float    focusColor[4], textColor[4], focusTextColor[4];
     float    x0, y0, x1, y1; /* solved, framebuffer pixels */
 } Widget;
 
@@ -103,6 +112,14 @@ struct PvkgContext_T {
     uint32_t          freeCount;
     int32_t           layoutDirty;
     int32_t           recordDirty;
+    int32_t           focus;        /* index of the focused widget, or -1 */
+    int32_t           paused;       /* stored for the application, read by nothing here */
+    int32_t           navHeld;      /* the direction held at the last pvkgUpdate() */
+    float             navTimer;     /* seconds until the held direction moves the focus again */
+    uint32_t          confirmButtons, cancelButtons;
+    int32_t           prevConfirm, prevCancel;
+    PvkgEvent        *events;       /* a ring: eventCount events from eventHead on */
+    uint32_t          eventHead, eventCount, maxEvents;
     PvkCommandBuffer  recorded; /* holds the current recording, or NULL */
     PvkgQuad         *quads;
     PvkgBatch        *batches;
@@ -141,7 +158,11 @@ static void reset_widget(Widget *w)
     w->textOffset = -1;
     w->font = -1;
     w->fontSize = 32.0f;
+    w->enabled = 1;
     w->color[0] = w->color[1] = w->color[2] = w->color[3] = 1.0f;
+    w->focusColor[0] = w->focusColor[1] = w->focusColor[2] = w->focusColor[3] = 1.0f;
+    w->textColor[0] = w->textColor[1] = w->textColor[2] = w->textColor[3] = 1.0f;
+    w->focusTextColor[0] = w->focusTextColor[1] = w->focusTextColor[2] = w->focusTextColor[3] = 1.0f;
 }
 
 static int resolve(PvkgContext ctx, PvkgHandle h)
@@ -154,6 +175,23 @@ static int resolve(PvkgContext ctx, PvkgHandle h)
 }
 
 /* Steps from the root down to a widget. */
+/* Adds an event to the end of the queue. */
+static void raise_event(PvkgContext ctx, PvkgEventType type, int index)
+{
+    PvkgEvent *e;
+
+    if (!ctx->maxEvents)
+        return;
+    if (ctx->eventCount == ctx->maxEvents) {
+        printf("pvkg: the event queue holds its maxEvents (%u) events; an event was dropped\n", (unsigned)ctx->maxEvents);
+        return;
+    }
+    e = &ctx->events[(ctx->eventHead + ctx->eventCount++) % ctx->maxEvents];
+    e->type              = type;
+    e->widget.index      = index;
+    e->widget.generation = ctx->widgets[index].generation;
+}
+
 static int depth_of(PvkgContext ctx, int index)
 {
     int depth = 0;
@@ -536,6 +574,12 @@ PvkResult pvkgCreateContext(PvkDevice device, const PvkgContextCreateInfo *info,
     ctx->quads         = calloc(ctx->maxQuads, sizeof(PvkgQuad));
     ctx->batches       = calloc(ctx->maxQuads, sizeof(PvkgBatch));
     ctx->freeSlots     = calloc(ctx->maxWidgets, sizeof(int32_t));
+    ctx->focus         = -1;
+    ctx->navHeld       = NAV_NONE;
+    ctx->confirmButtons = info->confirmButtons;
+    ctx->cancelButtons  = info->cancelButtons;
+    ctx->maxEvents      = info->maxEvents;
+    ctx->events         = calloc(ctx->maxEvents ? ctx->maxEvents : 1, sizeof(PvkgEvent));
     ctx->maxTextures   = info->maxTextures;
     ctx->textures      = calloc(ctx->maxTextures ? ctx->maxTextures : 1, sizeof(Texture));
     ctx->maxFonts      = info->maxFonts;
@@ -544,7 +588,7 @@ PvkResult pvkgCreateContext(PvkDevice device, const PvkgContextCreateInfo *info,
     ctx->textPool      = malloc(ctx->textPoolSize ? ctx->textPoolSize : 1);
     pvkGetPhysicalDeviceMemoryProperties(info->physicalDevice, &ctx->memory);
     if (!ctx->widgets || !ctx->quads || !ctx->batches || !ctx->freeSlots || !ctx->textures || !ctx->fonts
-        || !ctx->textPool) {
+        || !ctx->textPool || !ctx->events) {
         pvkgDestroyContext(device, ctx);
         return PVK_ERROR_OUT_OF_HOST_MEMORY;
     }
@@ -602,6 +646,7 @@ void pvkgDestroyContext(PvkDevice device, PvkgContext ctx)
     free(ctx->textures);
     free(ctx->fonts);
     free(ctx->textPool);
+    free(ctx->events);
     free(ctx);
 }
 
@@ -611,7 +656,7 @@ PvkgHandle pvkgCreateWidget(PvkgContext ctx, PvkgWidgetKind kind, PvkgHandle par
     Widget *w, *p;
     int parentIndex, index;
 
-    if (!ctx || (kind != PVKG_WIDGET_KIND_PANEL && kind != PVKG_WIDGET_KIND_LABEL && kind != PVKG_WIDGET_KIND_IMAGE))
+    if (!ctx || (int)kind < PVKG_WIDGET_KIND_PANEL || kind > PVKG_WIDGET_KIND_BUTTON)
         return noHandle;
     parentIndex = resolve(ctx, parent);
     if (parentIndex < 0)
@@ -633,11 +678,13 @@ PvkgHandle pvkgCreateWidget(PvkgContext ctx, PvkgWidgetKind kind, PvkgHandle par
     w->alive  = 1;
     w->kind   = kind;
     w->parent = parentIndex;
-    /* A label's text starts centered in the label's rectangle. */
-    if (kind == PVKG_WIDGET_KIND_LABEL) {
+    /* The text of a label and of a button starts centered in the widget's rectangle. */
+    if (kind == PVKG_WIDGET_KIND_LABEL || kind == PVKG_WIDGET_KIND_BUTTON) {
         w->alignH = PVKG_ALIGN_CENTER;
         w->alignV = PVKG_ALIGN_MIDDLE;
     }
+    if (kind == PVKG_WIDGET_KIND_BUTTON)
+        w->focusable = 1;
 
     /* Appended last, so later siblings draw in front. */
     p = &ctx->widgets[parentIndex];
@@ -683,6 +730,8 @@ static void destroy_recursive(PvkgContext ctx, int index)
     w->alive = 0;
     w->parent = w->firstChild = w->lastChild = w->nextSibling = -1;
     w->generation++; /* every handle to the slot is now stale */
+    if (ctx->focus == index)
+        ctx->focus = -1;
     ctx->freeSlots[ctx->freeCount++] = index;
 }
 
@@ -759,6 +808,118 @@ void pvkgSetColor(PvkgContext ctx, PvkgHandle widget, float r, float g, float b,
     ctx->widgets[i].color[2] = b;
     ctx->widgets[i].color[3] = a;
     ctx->recordDirty = 1;
+}
+
+void pvkgSetFocusColor(PvkgContext ctx, PvkgHandle widget, float r, float g, float b, float a)
+{
+    int i = resolve(ctx, widget);
+    if (i < 0)
+        return;
+    ctx->widgets[i].focusColor[0] = r;
+    ctx->widgets[i].focusColor[1] = g;
+    ctx->widgets[i].focusColor[2] = b;
+    ctx->widgets[i].focusColor[3] = a;
+    ctx->recordDirty = 1;
+}
+
+void pvkgSetTextColor(PvkgContext ctx, PvkgHandle widget, float r, float g, float b, float a)
+{
+    int i = resolve(ctx, widget);
+    if (i < 0)
+        return;
+    ctx->widgets[i].textColor[0] = r;
+    ctx->widgets[i].textColor[1] = g;
+    ctx->widgets[i].textColor[2] = b;
+    ctx->widgets[i].textColor[3] = a;
+    ctx->recordDirty = 1;
+}
+
+void pvkgSetFocusTextColor(PvkgContext ctx, PvkgHandle widget, float r, float g, float b, float a)
+{
+    int i = resolve(ctx, widget);
+    if (i < 0)
+        return;
+    ctx->widgets[i].focusTextColor[0] = r;
+    ctx->widgets[i].focusTextColor[1] = g;
+    ctx->widgets[i].focusTextColor[2] = b;
+    ctx->widgets[i].focusTextColor[3] = a;
+    ctx->recordDirty = 1;
+}
+
+void pvkgSetEnabled(PvkgContext ctx, PvkgHandle widget, int enabled)
+{
+    int i = resolve(ctx, widget);
+    if (i < 0)
+        return;
+    ctx->widgets[i].enabled = enabled != 0;
+}
+
+int pvkgGetEnabled(PvkgContext ctx, PvkgHandle widget)
+{
+    int i = resolve(ctx, widget);
+    return i >= 0 && ctx->widgets[i].enabled;
+}
+
+void pvkgSetFocusable(PvkgContext ctx, PvkgHandle widget, int focusable)
+{
+    int i = resolve(ctx, widget);
+    if (i < 0)
+        return;
+    ctx->widgets[i].focusable = focusable != 0;
+    /* A widget that stops being focusable gives the focus up. */
+    if (!focusable && ctx->focus == i)
+        ctx->focus = -1;
+    ctx->recordDirty = 1;
+}
+
+void pvkgSetFocus(PvkgContext ctx, PvkgHandle widget)
+{
+    int i;
+
+    if (!ctx)
+        return;
+    i = resolve(ctx, widget);
+    /* A handle that names no widget takes the focus away. */
+    if (i >= 0 && !ctx->widgets[i].focusable)
+        return;
+    if (ctx->focus == i)
+        return;
+    ctx->focus = i;
+    ctx->recordDirty = 1;
+    if (i >= 0)
+        raise_event(ctx, PVKG_EVENT_TYPE_FOCUS, i);
+}
+
+int pvkgPopEvent(PvkgContext ctx, PvkgEvent *event)
+{
+    if (!ctx || !event || !ctx->eventCount)
+        return 0;
+    *event = ctx->events[ctx->eventHead];
+    ctx->eventHead = (ctx->eventHead + 1) % ctx->maxEvents;
+    ctx->eventCount--;
+    return 1;
+}
+
+void pvkgSetPaused(PvkgContext ctx, int paused)
+{
+    if (ctx)
+        ctx->paused = paused != 0;
+}
+
+int pvkgPaused(PvkgContext ctx)
+{
+    return ctx ? ctx->paused : 0;
+}
+
+PvkgHandle pvkgGetFocus(PvkgContext ctx)
+{
+    PvkgHandle h = noHandle;
+
+    if (ctx && ctx->focus >= 0) {
+        h.index      = ctx->focus;
+        h.generation = ctx->widgets[ctx->focus].generation;
+    }
+    return h;
 }
 
 /* The anchor's point on the parent and on the child coincide, then the child moves by (x, y). */
@@ -1054,6 +1215,137 @@ PvkgRect pvkgGetRect(PvkgContext ctx, PvkgHandle widget)
 }
 
 /* Adds one quad; texture -1 for a solid one. Quads past maxQuads are dropped. */
+/* Focusable, enabled, and shown: the widget and every parent up to the root are visible. */
+static int navigable(PvkgContext ctx, int index)
+{
+    const Widget *w;
+    int walk;
+
+    if (index < 0 || (uint32_t)index >= ctx->widgetCount)
+        return 0;
+    w = &ctx->widgets[index];
+    if (!w->alive || !w->focusable || !w->enabled)
+        return 0;
+    for (walk = index; walk >= 0; walk = ctx->widgets[walk].parent)
+        if (!ctx->widgets[walk].alive || !ctx->widgets[walk].visible)
+            return 0;
+    return 1;
+}
+
+/* The navigable widget in the direction with the lowest distance along it plus 3 times the distance across. */
+static int pick_in_direction(PvkgContext ctx, int from, int dir)
+{
+    const Widget *src = &ctx->widgets[from];
+    float sx = (src->x0 + src->x1) * 0.5f, sy = (src->y0 + src->y1) * 0.5f, bestScore = 0.0f;
+    int best = -1;
+    uint32_t i;
+
+    for (i = 1; i < ctx->widgetCount; i++) {
+        const Widget *dst = &ctx->widgets[i];
+        float dx, dy, along, across, score;
+
+        if ((int)i == from || !navigable(ctx, (int)i))
+            continue;
+        dx = (dst->x0 + dst->x1) * 0.5f - sx;
+        dy = (dst->y0 + dst->y1) * 0.5f - sy;
+        if (dir == NAV_UP || dir == NAV_DOWN) {
+            along  = dir == NAV_UP ? -dy : dy;
+            across = fabsf(dx);
+        } else {
+            along  = dir == NAV_LEFT ? -dx : dx;
+            across = fabsf(dy);
+        }
+        if (along <= 0.0f)
+            continue;
+        score = along + across * 3.0f;
+        if (best < 0 || score < bestScore) {
+            best      = (int)i;
+            bestScore = score;
+        }
+    }
+    return best;
+}
+
+static void move_focus(PvkgContext ctx, int dir)
+{
+    int next = -1;
+    uint32_t i;
+
+    /* With no focus any direction gives the first navigable widget the focus. */
+    if (ctx->focus < 0 || !navigable(ctx, ctx->focus)) {
+        for (i = 1; i < ctx->widgetCount && next < 0; i++)
+            if (navigable(ctx, (int)i))
+                next = (int)i;
+    } else {
+        next = pick_in_direction(ctx, ctx->focus, dir);
+    }
+    /* At the edge of a menu the focus stays. */
+    if (next < 0 || next == ctx->focus)
+        return;
+    ctx->focus = next;
+    ctx->recordDirty = 1;
+    raise_event(ctx, PVKG_EVENT_TYPE_FOCUS, next);
+}
+
+void pvkgUpdate(PvkgContext ctx, float dt, const struct padButtonStatus *pad)
+{
+    int dir = NAV_NONE, confirm, cancel;
+    unsigned pressed = 0;
+
+    if (!ctx)
+        return;
+    solve(ctx);
+    /* A focused widget that was hidden or stopped being enabled loses the focus. */
+    if (ctx->focus >= 0 && !navigable(ctx, ctx->focus)) {
+        ctx->focus = -1;
+        ctx->recordDirty = 1;
+    }
+
+    if (pad) {
+        /* libpad: a pressed button is a 0 bit; the sticks are valid in the analog modes only, 0x80 at rest. */
+        pressed = ~(unsigned)pad->btns & 0xFFFFu;
+        int analog = (pad->mode >> 4) == 0x7 || (pad->mode >> 4) == 0x5;
+        float lx = analog ? ((float)pad->ljoy_h - 128.0f) / 127.0f : 0.0f;
+        float ly = analog ? ((float)pad->ljoy_v - 128.0f) / 127.0f : 0.0f;
+
+        if ((pressed & PAD_UP) || ly < -STICK_DEADZONE)
+            dir = NAV_UP;
+        else if ((pressed & PAD_DOWN) || ly > STICK_DEADZONE)
+            dir = NAV_DOWN;
+        else if ((pressed & PAD_LEFT) || lx < -STICK_DEADZONE)
+            dir = NAV_LEFT;
+        else if ((pressed & PAD_RIGHT) || lx > STICK_DEADZONE)
+            dir = NAV_RIGHT;
+    }
+
+    /* A held direction moves the focus once, again after the initial delay, then at the repeat delay. */
+    if (dir == NAV_NONE) {
+        ctx->navHeld  = NAV_NONE;
+        ctx->navTimer = 0.0f;
+    } else if (dir != ctx->navHeld) {
+        ctx->navHeld  = dir;
+        ctx->navTimer = NAV_INITIAL_DELAY;
+        move_focus(ctx, dir);
+    } else {
+        ctx->navTimer -= dt;
+        if (ctx->navTimer <= 0.0f) {
+            ctx->navTimer = NAV_REPEAT_DELAY;
+            move_focus(ctx, dir);
+        }
+    }
+
+    /* Confirm and cancel count in the call that first sees the button pressed. */
+    confirm = (pressed & ctx->confirmButtons) != 0;
+    cancel  = (pressed & ctx->cancelButtons) != 0;
+    if (confirm && !ctx->prevConfirm && ctx->focus >= 0 && navigable(ctx, ctx->focus))
+        raise_event(ctx, PVKG_EVENT_TYPE_CONFIRM, ctx->focus);
+    /* Cancel with no widget focused goes to the root. */
+    if (cancel && !ctx->prevCancel)
+        raise_event(ctx, PVKG_EVENT_TYPE_CANCEL, ctx->focus >= 0 ? ctx->focus : ROOT);
+    ctx->prevConfirm = confirm;
+    ctx->prevCancel  = cancel;
+}
+
 static void emit_quad(PvkgContext ctx, float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1,
                       const float *color, PvkgQuadKind kind, int32_t texture)
 {
@@ -1321,11 +1613,17 @@ static void emit_widget(PvkgContext ctx, int index)
     /* A hidden widget takes its whole subtree with it. */
     if (!w->visible)
         return;
-    /* A label is its text alone; the other kinds are their background. */
-    if (index != ROOT && w->kind != PVKG_WIDGET_KIND_LABEL)
-        emit_background(ctx, w, w->color);
-    if (index != ROOT && w->kind == PVKG_WIDGET_KIND_LABEL && w->textOffset >= 0 && w->font >= 0)
-        emit_text(ctx, w, w->color);
+    if (index != ROOT) {
+        /* The focused widget draws in its focus colors. */
+        int focused = w->focusable && ctx->focus == index;
+        const float *color = focused ? w->focusColor : w->color;
+
+        /* A label is its text alone, in the widget's color; text over a background takes the text color. */
+        if (w->kind != PVKG_WIDGET_KIND_LABEL)
+            emit_background(ctx, w, color);
+        if (w->kind != PVKG_WIDGET_KIND_IMAGE && w->textOffset >= 0 && w->font >= 0)
+            emit_text(ctx, w, w->kind == PVKG_WIDGET_KIND_LABEL ? color : focused ? w->focusTextColor : w->textColor);
+    }
     for (ci = w->firstChild; ci >= 0; ci = ctx->widgets[ci].nextSibling)
         emit_widget(ctx, ci);
 }

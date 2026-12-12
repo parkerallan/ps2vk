@@ -3868,9 +3868,7 @@ PvkResult pvkGetQueryPoolResults(PvkDevice device, PvkQueryPool pool, uint32_t f
  * @defgroup helpers Helper functions
  * @brief The steps most applications repeat, each as one call.
  *
- * Declared here, implemented in src/ps2vk_lib.c on top of the pvk functions.
- * A helper creates nothing an application could not create with the pvk
- * functions.
+ * Implemented in src/ps2vk_lib.c on top of the pvk functions.
  *
  * @anchor paths
  * A path given to a helper or to the GUI library is a file name with its
@@ -4004,6 +4002,8 @@ void pvklFreeImage(PvklImage *image);
  * @{
  */
 
+struct padButtonStatus;
+
 /** @brief A GUI context: the widget tree, its textures, its fonts, its text, its draw list, and the pipelines and vertex buffer the draw list is drawn with. */
 typedef struct PvkgContext_T *PvkgContext;
 
@@ -4073,16 +4073,29 @@ typedef enum PvkgAnchor {
 /** @brief Where a widget's text sits in the widget's rectangle, left to right. */
 typedef enum PvkgAlignH {
     PVKG_ALIGN_LEFT   = 0, /**< The text's left edge on the rectangle's left edge. The value a new panel or image has. */
-    PVKG_ALIGN_CENTER = 1, /**< The text's middle on the rectangle's middle. The value a new label has. */
+    PVKG_ALIGN_CENTER = 1, /**< The text's middle on the rectangle's middle. The value a new label or button has. */
     PVKG_ALIGN_RIGHT  = 2  /**< The text's right edge on the rectangle's right edge. */
 } PvkgAlignH;
 
 /** @brief Where a widget's text sits in the widget's rectangle, top to bottom. */
 typedef enum PvkgAlignV {
     PVKG_ALIGN_TOP    = 0, /**< The first line's top on the rectangle's top edge. The value a new panel or image has. */
-    PVKG_ALIGN_MIDDLE = 1, /**< The middle of the lines on the rectangle's middle. The value a new label has. */
+    PVKG_ALIGN_MIDDLE = 1, /**< The middle of the lines on the rectangle's middle. The value a new label or button has. */
     PVKG_ALIGN_BOTTOM = 2  /**< The last line's bottom on the rectangle's bottom edge. */
 } PvkgAlignV;
+
+/** @brief What happened to a widget. */
+typedef enum PvkgEventType {
+    PVKG_EVENT_TYPE_CONFIRM = 0, /**< A confirm button was pressed while the widget had the focus and was navigable, see pvkgUpdate(). */
+    PVKG_EVENT_TYPE_CANCEL  = 1, /**< A cancel button was pressed. The widget is the one with the focus; with no widget focused it is the root, whose handle has index 0. */
+    PVKG_EVENT_TYPE_FOCUS   = 2  /**< The widget got the focus, from pvkgUpdate() or from pvkgSetFocus(). Taking the focus away raises no event. */
+} PvkgEventType;
+
+/** @brief One event of a context's queue, read with pvkgPopEvent(). */
+typedef struct PvkgEvent {
+    PvkgEventType type;   /**< What happened. */
+    PvkgHandle    widget; /**< The widget the event is for. The handle names no widget when the widget was destroyed after the event was raised. */
+} PvkgEvent;
 
 /** @brief A widget's rectangle after layout, in framebuffer pixels. */
 typedef struct PvkgRect {
@@ -4096,7 +4109,8 @@ typedef struct PvkgRect {
 typedef enum PvkgWidgetKind {
     PVKG_WIDGET_KIND_PANEL = 0, /**< A rectangle filled with the widget's color or, when the widget has a texture, with the texture multiplied by the widget's color. */
     PVKG_WIDGET_KIND_LABEL = 1, /**< The widget's text in the widget's font and color, see pvkgSetText(). A label has no background: without text or without a font the widget draws nothing. */
-    PVKG_WIDGET_KIND_IMAGE = 2  /**< A rectangle filled with the widget's texture multiplied by the widget's color. Without a texture the widget draws nothing. */
+    PVKG_WIDGET_KIND_IMAGE = 2, /**< A rectangle filled with the widget's texture multiplied by the widget's color. Without a texture the widget draws nothing. */
+    PVKG_WIDGET_KIND_BUTTON = 3 /**< A panel that starts focusable, see pvkgSetFocus(), and with its text centered. */
 } PvkgWidgetKind;
 
 /** @brief What the GS does with a quad of the draw list. */
@@ -4164,6 +4178,9 @@ typedef struct PvkgContextCreateInfo {
     uint32_t          height;                  /**< Height of the reference space in pixels. */
     uint32_t          maxWidgets;              /**< Size of the widget array, the root included: 2 to PVKG_MAX_WIDGETS. */
     uint32_t          maxQuads;                /**< Most quads one draw list holds; 0 = maxWidgets. The vertex buffer takes 96 bytes of EE RAM per quad. */
+    uint32_t          maxEvents;               /**< Most events the queue holds between two drains with pvkgPopEvent(), 12 bytes of EE RAM each. An event raised while the queue is full is dropped and a line is printed. 0: no event is queued. */
+    uint32_t          confirmButtons;          /**< The buttons that confirm: libpad PAD_ bits, such as PAD_CROSS; any one of them pressed counts. 0: no button confirms. */
+    uint32_t          cancelButtons;           /**< The buttons that cancel: libpad PAD_ bits, such as PAD_CIRCLE; any one of them pressed counts. 0: no button cancels. */
     uint32_t          maxFonts;                /**< Most fonts the context holds: the number of different files pvkgSetFont() can load. 0: the context holds no font. */
     uint32_t          textPoolSize;            /**< Bytes of EE RAM for the strings of all widgets together, each string taking its length plus 1. 0: no widget has text. */
     uint32_t          maxTextures;             /**< Most textures the context holds: the number of different files pvkgSetTexture() can load. 0: the context holds no texture. */
@@ -4204,8 +4221,10 @@ void pvkgDestroyContext(PvkDevice device, PvkgContext context);
  *
  * The new widget is anchored at its parent's top-left corner with no
  * offset, 100 × 100 pixels, opaque white, with no texture, no text, no
- * font and a font size of 32. It is drawn after its parent and after the
- * children its parent already has, so on top of them.
+ * font and a font size of 32. Its focus color, text color and focus text
+ * color are opaque white; it is enabled, and focusable only when it is a
+ * button. It is drawn after its parent and after the children its parent
+ * already has, so on top of them.
  *
  * @param context The context.
  * @param kind What the widget is.
@@ -4386,9 +4405,14 @@ void pvkgSetSlice(PvkgContext context, PvkgHandle widget, float slice);
  * PvkgContextCreateInfo::textPoolSize. When the pool has no room for the
  * string, the call prints that and the widget keeps the text it had.
  *
- * A PVKG_WIDGET_KIND_LABEL with text and a font draws the text in the
- * widget's color, one quad per glyph, all in one batch. The text of a
- * widget of another kind is kept and not drawn.
+ * A widget with text and a font draws the text, one quad per glyph, all
+ * in one batch.
+ *
+ * | Kind | Text | Color of the text | Color of the text while the widget has the focus |
+ * | --- | --- | --- | --- |
+ * | PVKG_WIDGET_KIND_LABEL | Drawn | pvkgSetColor() | pvkgSetFocusColor() |
+ * | PVKG_WIDGET_KIND_PANEL, PVKG_WIDGET_KIND_BUTTON | Drawn over the widget's background | pvkgSetTextColor() | pvkgSetFocusTextColor() |
+ * | PVKG_WIDGET_KIND_IMAGE | Kept and not drawn | | |
  *
  * | Byte of the string | Drawn as |
  * | --- | --- |
@@ -4464,6 +4488,181 @@ void pvkgSetAlign(PvkgContext context, PvkgHandle widget, PvkgAlignH alignH, Pvk
  * @param wrap Nonzero to wrap; 0, the value a new widget has, for lines that end only at a newline.
  */
 void pvkgSetWrap(PvkgContext context, PvkgHandle widget, int wrap);
+
+/**
+ * @brief Gives a widget the focus, or takes the focus away.
+ *
+ * At most one widget of a context has the focus: the highlighted widget
+ * of a menu. The widget with the focus is drawn with pvkgSetFocusColor()
+ * in place of pvkgSetColor() and its text with pvkgSetFocusTextColor() in
+ * place of pvkgSetTextColor(), from the next pvkgEmit() or pvkgRecord()
+ * on. The application moves the focus with this function; pvkgUpdate()
+ * moves the focus from the pad.
+ *
+ * | @p widget | Effect |
+ * | --- | --- |
+ * | A focusable widget, see pvkgSetFocusable() | That widget has the focus, also when it is hidden or not enabled. |
+ * | A widget that is not focusable | Nothing changes. |
+ * | A handle that names no widget | No widget has the focus. |
+ *
+ * The focus is also taken away when the widget that has it is destroyed
+ * or stops being focusable.
+ *
+ * @param context The context.
+ * @param widget The widget.
+ */
+void pvkgSetFocus(PvkgContext context, PvkgHandle widget);
+
+/**
+ * @brief Returns the widget that has the focus.
+ * @param context The context.
+ * @return The widget's handle; a handle with index -1 when no widget has the focus.
+ */
+PvkgHandle pvkgGetFocus(PvkgContext context);
+
+/**
+ * @brief Sets whether a widget can have the focus.
+ * @param context The context.
+ * @param widget The widget.
+ * @param focusable Nonzero when pvkgSetFocus() can give the widget the focus. A new button is focusable, a new widget of another kind is not. 0 on the widget that has the focus takes the focus away.
+ */
+void pvkgSetFocusable(PvkgContext context, PvkgHandle widget, int focusable);
+
+/**
+ * @brief Sets a widget's enabled flag.
+ *
+ * The flag is stored and read back with pvkgGetEnabled(). The flag changes
+ * nothing a widget draws and does not stop pvkgSetFocus(); pvkgUpdate()
+ * does not move the focus to a widget that is not enabled.
+ *
+ * @param context The context.
+ * @param widget The widget.
+ * @param enabled Nonzero for enabled, the value a new widget has; 0 for not enabled.
+ */
+void pvkgSetEnabled(PvkgContext context, PvkgHandle widget, int enabled);
+
+/**
+ * @brief Returns a widget's enabled flag.
+ * @param context The context.
+ * @param widget The widget.
+ * @return 1 when the flag is set; 0 when the flag is clear or the handle names no widget.
+ */
+int pvkgGetEnabled(PvkgContext context, PvkgHandle widget);
+
+/**
+ * @brief Moves the focus and raises events from the state of a pad, once per frame.
+ *
+ * @p pad is the state the application reads with padRead() of ps2sdk's
+ * libpad; the application opens the pad's port and the library reads no
+ * pad of its own.
+ *
+ * | Direction | Held when |
+ * | --- | --- |
+ * | Up | PAD_UP is pressed, or the left stick is more than 0.55 of its travel up |
+ * | Down | PAD_DOWN is pressed, or the left stick is more than 0.55 of its travel down |
+ * | Left | PAD_LEFT is pressed, or the left stick is more than 0.55 of its travel left |
+ * | Right | PAD_RIGHT is pressed, or the left stick is more than 0.55 of its travel right |
+ *
+ * With more than one direction held, the first row of the table that is
+ * held counts. The left stick counts only while the pad is in an analog
+ * mode (the upper 4 bits of padButtonStatus::mode are 0x7 or 0x5); a
+ * stick byte of 0x80 is the stick at rest. A pad starts in digital mode,
+ * where its stick bytes are 0; the application switches the pad to an
+ * analog mode with libpad's padSetMainMode().
+ *
+ * A widget is navigable when it is focusable, enabled, and visible along
+ * with every parent up to the root.
+ *
+ * | Step | Rule |
+ * | --- | --- |
+ * | Drop | A focused widget that is not navigable loses the focus. |
+ * | Repeat | A direction moves the focus in the call that first sees it held, again once it has been held 0.36 s, then every 0.11 s. A direction that changes or is let go starts over. |
+ * | First | With no widget focused, a move gives the focus to the navigable widget created first. |
+ * | Next | Otherwise the focus goes to the navigable widget whose center lies in the direction from the focused widget's center, the one with the lowest distance along the direction plus 3 × the distance across it. With no such widget the focus stays. |
+ *
+ * | Event, in the order one call raises them | Raised when |
+ * | --- | --- |
+ * | PVKG_EVENT_TYPE_FOCUS | The call moved the focus to a widget. |
+ * | PVKG_EVENT_TYPE_CONFIRM | A button of PvkgContextCreateInfo::confirmButtons is pressed and none was pressed at the call before, and the widget with the focus is navigable. |
+ * | PVKG_EVENT_TYPE_CANCEL | A button of PvkgContextCreateInfo::cancelButtons is pressed and none was pressed at the call before. |
+ *
+ * The application reads the events with pvkgPopEvent() after the call.
+ *
+ * @param context The context.
+ * @param dt Seconds since the last call.
+ * @param pad The pad's state from padRead(); NULL for no pad, which counts as no direction held.
+ */
+void pvkgUpdate(PvkgContext context, float dt, const struct padButtonStatus *pad);
+
+/**
+ * @brief Takes the oldest event out of a context's queue.
+ *
+ * pvkgUpdate() and pvkgSetFocus() add events to the end of the queue,
+ * which holds PvkgContextCreateInfo::maxEvents events; the application
+ * calls this function until it returns 0, once per frame after
+ * pvkgUpdate().
+ *
+ * @param context The context.
+ * @param event Receives the event.
+ * @return 1 when @p event was written; 0 when the queue is empty or an argument is NULL.
+ */
+int pvkgPopEvent(PvkgContext context, PvkgEvent *event);
+
+/**
+ * @brief Sets a context's pause flag.
+ *
+ * The context stores the flag and does nothing else with the flag:
+ * pvkgUpdate(), pvkgPopEvent() and pvkgEmit() work the same with the flag
+ * set. The application reads the flag with pvkgPaused() to skip its own
+ * physics, animation and audio while a menu is open.
+ *
+ * @param context The context.
+ * @param paused Nonzero sets the flag, 0 clears the flag. A new context's flag is clear.
+ */
+void pvkgSetPaused(PvkgContext context, int paused);
+
+/**
+ * @brief Reads a context's pause flag.
+ * @param context The context.
+ * @return 1 when the flag is set; 0 when the flag is clear or @p context is NULL.
+ */
+int pvkgPaused(PvkgContext context);
+
+/**
+ * @brief Sets the color a widget is drawn with in place of pvkgSetColor() while the widget has the focus.
+ * @param context The context.
+ * @param widget The widget.
+ * @param r Red, 0 to 1.
+ * @param g Green, 0 to 1.
+ * @param b Blue, 0 to 1.
+ * @param a Alpha, 0 to 1.
+ */
+void pvkgSetFocusColor(PvkgContext context, PvkgHandle widget, float r, float g, float b, float a);
+
+/**
+ * @brief Sets the color of the text of a panel or a button.
+ *
+ * A label's text takes pvkgSetColor(), because a label has no background.
+ *
+ * @param context The context.
+ * @param widget The widget.
+ * @param r Red, 0 to 1.
+ * @param g Green, 0 to 1.
+ * @param b Blue, 0 to 1.
+ * @param a Alpha, 0 to 1.
+ */
+void pvkgSetTextColor(PvkgContext context, PvkgHandle widget, float r, float g, float b, float a);
+
+/**
+ * @brief Sets the color of the text of a panel or a button while the widget has the focus.
+ * @param context The context.
+ * @param widget The widget.
+ * @param r Red, 0 to 1.
+ * @param g Green, 0 to 1.
+ * @param b Blue, 0 to 1.
+ * @param a Alpha, 0 to 1.
+ */
+void pvkgSetFocusTextColor(PvkgContext context, PvkgHandle widget, float r, float g, float b, float a);
 
 /**
  * @brief Records the copy into GS VRAM of every texture and font atlas loaded since the last call.
