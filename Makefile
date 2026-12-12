@@ -10,7 +10,7 @@ RML_SHADERS = tools/rml/build/ps2vk_rml_solid_vert.c tools/rml/build/ps2vk_rml_s
 EE_INCS = -Iinclude -I$(PS2SDK)/ports/include
 EE_WARNFLAGS = -Wall -Wextra
 
-all: $(EE_LIB) shaderc fontc clear triangle cube lighting rain rtt water grass
+all: $(EE_LIB) shaderc fontc clear triangle cube lighting rain rtt water grass gui
 
 $(EE_OBJS): include/ps2vk.h include/ps2vk_vu1_layout.h src/pvk_internal.h
 
@@ -58,6 +58,9 @@ water: $(EE_LIB) shaderc
 grass: $(EE_LIB) shaderc
 	$(MAKE) -C samples/grass
 
+gui: $(EE_LIB) fontc
+	$(MAKE) -C samples/gui
+
 test:
 	$(MAKE) -C tools/shaderc test
 
@@ -77,8 +80,9 @@ clean:
 	$(MAKE) -C samples/rtt clean
 	$(MAKE) -C samples/water clean
 	$(MAKE) -C samples/grass clean
+	$(MAKE) -C samples/gui clean
 
-.PHONY: all shaderc fontc clear triangle cube lighting rain rtt water grass test docs clean
+.PHONY: all shaderc fontc clear triangle cube lighting rain rtt water grass gui test docs clean
 
 # The PS2 build rules come from ps2sdk. `make test` and `make docs` run on the
 # PC alone, so they work without PS2SDK set.
