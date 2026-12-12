@@ -54,6 +54,27 @@ PvkResult pvklLoadShader(PvkDevice device, const char *path, PvkShaderModule *mo
     return res;
 }
 
+PvkResult pvklFindMemoryType(PvkPhysicalDevice physicalDevice, uint32_t memoryTypeBits, uint32_t properties,
+                             uint32_t *memoryTypeIndex)
+{
+    PvkPhysicalDeviceMemoryProperties memory;
+
+    if (!physicalDevice || !memoryTypeIndex) {
+        pvk_error("pvklFindMemoryType: physicalDevice and memoryTypeIndex must not be NULL\n");
+        return PVK_ERROR_VALIDATION_FAILED;
+    }
+    pvkGetPhysicalDeviceMemoryProperties(physicalDevice, &memory);
+    for (uint32_t i = 0; i < memory.memoryTypeCount; i++) {
+        if ((memoryTypeBits & (1u << i)) && (memory.memoryTypes[i].propertyFlags & properties) == properties) {
+            *memoryTypeIndex = i;
+            return PVK_SUCCESS;
+        }
+    }
+    pvk_error("pvklFindMemoryType: no memory type in memoryTypeBits 0x%x has properties 0x%x\n",
+              (unsigned)memoryTypeBits, (unsigned)properties);
+    return PVK_ERROR_FEATURE_NOT_PRESENT;
+}
+
 /* 8-bit alpha to the GS's: 255 becomes 0x80. */
 static uint32_t gs_alpha(uint32_t a)
 {

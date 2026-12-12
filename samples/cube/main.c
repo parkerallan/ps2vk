@@ -29,17 +29,6 @@
         }                                                                 \
     } while (0)
 
-/* The first memory type allowed by typeBits that has every flag in flags. */
-static uint32_t memory_type(PvkPhysicalDevice physicalDevice, uint32_t typeBits, uint32_t flags)
-{
-    PvkPhysicalDeviceMemoryProperties memory;
-    pvkGetPhysicalDeviceMemoryProperties(physicalDevice, &memory);
-    for (uint32_t i = 0; i < memory.memoryTypeCount; i++)
-        if ((typeBits & (1u << i)) && (memory.memoryTypes[i].propertyFlags & flags) == flags)
-            return i;
-    return 0;
-}
-
 /* Vertex binding 0: positions as R16G16B16_SNORM (32767 = 1.0, 6 bytes each);
  * binding 1: texture coordinates as R16G16_UNORM (65535 = 1.0, 4 bytes). The
  * shader sees both as vec4s, w = 1. */
@@ -178,9 +167,12 @@ int main(void)
     CHECK(pvkCreateImage(device, &depthInfo, &depth));
     PvkMemoryRequirements depthReq;
     pvkGetImageMemoryRequirements(device, depth, &depthReq);
+    uint32_t depthMemoryType;
+    CHECK(pvklFindMemoryType(physicalDevice, depthReq.memoryTypeBits, PVK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                             &depthMemoryType));
     PvkMemoryAllocateInfo depthMemoryInfo = {
         .allocationSize  = depthReq.size,
-        .memoryTypeIndex = memory_type(physicalDevice, depthReq.memoryTypeBits, PVK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+        .memoryTypeIndex = depthMemoryType,
     };
     CHECK(pvkAllocateMemory(device, &depthMemoryInfo, &depthMemory));
     CHECK(pvkBindImageMemory(device, depth, depthMemory, 0));
@@ -188,9 +180,12 @@ int main(void)
     CHECK(pvkCreateImage(device, &textureInfo, &texture));
     PvkMemoryRequirements textureReq;
     pvkGetImageMemoryRequirements(device, texture, &textureReq);
+    uint32_t textureMemoryType;
+    CHECK(pvklFindMemoryType(physicalDevice, textureReq.memoryTypeBits, PVK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                             &textureMemoryType));
     PvkMemoryAllocateInfo textureMemoryInfo = {
         .allocationSize  = textureReq.size,
-        .memoryTypeIndex = memory_type(physicalDevice, textureReq.memoryTypeBits, PVK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+        .memoryTypeIndex = textureMemoryType,
     };
     CHECK(pvkAllocateMemory(device, &textureMemoryInfo, &textureMemory));
     CHECK(pvkBindImageMemory(device, texture, textureMemory, 0));
@@ -198,9 +193,12 @@ int main(void)
     CHECK(pvkCreateImage(device, &tableInfo, &colorTable));
     PvkMemoryRequirements colorTableReq;
     pvkGetImageMemoryRequirements(device, colorTable, &colorTableReq);
+    uint32_t colorTableMemoryType;
+    CHECK(pvklFindMemoryType(physicalDevice, colorTableReq.memoryTypeBits, PVK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                             &colorTableMemoryType));
     PvkMemoryAllocateInfo tableMemoryInfo = {
         .allocationSize  = colorTableReq.size,
-        .memoryTypeIndex = memory_type(physicalDevice, colorTableReq.memoryTypeBits, PVK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+        .memoryTypeIndex = colorTableMemoryType,
     };
     CHECK(pvkAllocateMemory(device, &tableMemoryInfo, &tableMemory));
     CHECK(pvkBindImageMemory(device, colorTable, tableMemory, 0));
@@ -221,9 +219,12 @@ int main(void)
     CHECK(pvkCreateBuffer(device, &bufferInfo, &vertexBuffer));
     PvkMemoryRequirements vertexBufferReq;
     pvkGetBufferMemoryRequirements(device, vertexBuffer, &vertexBufferReq);
+    uint32_t vertexBufferMemoryType;
+    CHECK(pvklFindMemoryType(physicalDevice, vertexBufferReq.memoryTypeBits, PVK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                             &vertexBufferMemoryType));
     PvkMemoryAllocateInfo vertexMemoryInfo = {
         .allocationSize  = vertexBufferReq.size,
-        .memoryTypeIndex = memory_type(physicalDevice, vertexBufferReq.memoryTypeBits, PVK_MEMORY_PROPERTY_HOST_VISIBLE_BIT),
+        .memoryTypeIndex = vertexBufferMemoryType,
     };
     CHECK(pvkAllocateMemory(device, &vertexMemoryInfo, &vertexMemory));
     CHECK(pvkBindBufferMemory(device, vertexBuffer, vertexMemory, 0));
@@ -236,9 +237,12 @@ int main(void)
     CHECK(pvkCreateBuffer(device, &indexInfo, &indexBuffer));
     PvkMemoryRequirements indexBufferReq;
     pvkGetBufferMemoryRequirements(device, indexBuffer, &indexBufferReq);
+    uint32_t indexBufferMemoryType;
+    CHECK(pvklFindMemoryType(physicalDevice, indexBufferReq.memoryTypeBits, PVK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                             &indexBufferMemoryType));
     PvkMemoryAllocateInfo indexMemoryInfo = {
         .allocationSize  = indexBufferReq.size,
-        .memoryTypeIndex = memory_type(physicalDevice, indexBufferReq.memoryTypeBits, PVK_MEMORY_PROPERTY_HOST_VISIBLE_BIT),
+        .memoryTypeIndex = indexBufferMemoryType,
     };
     CHECK(pvkAllocateMemory(device, &indexMemoryInfo, &indexMemory));
     CHECK(pvkBindBufferMemory(device, indexBuffer, indexMemory, 0));
@@ -251,9 +255,12 @@ int main(void)
     CHECK(pvkCreateBuffer(device, &textureBufferInfo, &textureBuffer));
     PvkMemoryRequirements textureBufferReq;
     pvkGetBufferMemoryRequirements(device, textureBuffer, &textureBufferReq);
+    uint32_t textureBufferMemoryType;
+    CHECK(pvklFindMemoryType(physicalDevice, textureBufferReq.memoryTypeBits, PVK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                             &textureBufferMemoryType));
     PvkMemoryAllocateInfo textureBufferMemoryInfo = {
         .allocationSize  = textureBufferReq.size,
-        .memoryTypeIndex = memory_type(physicalDevice, textureBufferReq.memoryTypeBits, PVK_MEMORY_PROPERTY_HOST_VISIBLE_BIT),
+        .memoryTypeIndex = textureBufferMemoryType,
     };
     CHECK(pvkAllocateMemory(device, &textureBufferMemoryInfo, &textureBufferMemory));
     CHECK(pvkBindBufferMemory(device, textureBuffer, textureBufferMemory, 0));
@@ -264,9 +271,12 @@ int main(void)
     CHECK(pvkCreateBuffer(device, &paletteBufferInfo, &paletteBuffer));
     PvkMemoryRequirements paletteBufferReq;
     pvkGetBufferMemoryRequirements(device, paletteBuffer, &paletteBufferReq);
+    uint32_t paletteBufferMemoryType;
+    CHECK(pvklFindMemoryType(physicalDevice, paletteBufferReq.memoryTypeBits, PVK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                             &paletteBufferMemoryType));
     PvkMemoryAllocateInfo paletteBufferMemoryInfo = {
         .allocationSize  = paletteBufferReq.size,
-        .memoryTypeIndex = memory_type(physicalDevice, paletteBufferReq.memoryTypeBits, PVK_MEMORY_PROPERTY_HOST_VISIBLE_BIT),
+        .memoryTypeIndex = paletteBufferMemoryType,
     };
     CHECK(pvkAllocateMemory(device, &paletteBufferMemoryInfo, &paletteBufferMemory));
     CHECK(pvkBindBufferMemory(device, paletteBuffer, paletteBufferMemory, 0));

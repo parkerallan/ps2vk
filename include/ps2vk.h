@@ -3904,6 +3904,30 @@ PvkResult pvkGetQueryPoolResults(PvkDevice device, PvkQueryPool pool, uint32_t f
  */
 PvkResult pvklLoadShader(PvkDevice device, const char *path, PvkShaderModule *module);
 
+/**
+ * @brief Finds the first memory type of pvkGetPhysicalDeviceMemoryProperties() that a resource can take and that has every asked property.
+ *
+ * Memory type i matches when bit i of memoryTypeBits is set and
+ * PvkMemoryType::propertyFlags of type i contains every bit of properties.
+ *
+ * | properties | Memory type found |
+ * | --- | --- |
+ * | 0 | The lowest type in memoryTypeBits |
+ * | PVK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, PVK_MEMORY_PROPERTY_HOST_COHERENT_BIT or both | 0, EE RAM |
+ * | PVK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | 1, GS VRAM |
+ * | PVK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT with either other bit | None |
+ *
+ * @param physicalDevice  The physical device.
+ * @param memoryTypeBits  PvkMemoryRequirements::memoryTypeBits of the buffer or image.
+ * @param properties      PvkMemoryPropertyFlagBits the memory type must have.
+ * @param[out] memoryTypeIndex The type's index, for PvkMemoryAllocateInfo::memoryTypeIndex; unchanged on failure.
+ * @return PVK_SUCCESS; PVK_ERROR_FEATURE_NOT_PRESENT when no type in
+ *         memoryTypeBits has the properties; or PVK_ERROR_VALIDATION_FAILED
+ *         for a NULL argument. The reason is printed.
+ */
+PvkResult pvklFindMemoryType(PvkPhysicalDevice physicalDevice, uint32_t memoryTypeBits, uint32_t properties,
+                             uint32_t *memoryTypeIndex);
+
 /** @brief A PNG read by pvklLoadImage(): the texels of a texture and, for image formats PVK_FORMAT_T8 and PVK_FORMAT_T4, the texture's color table. */
 typedef struct PvklImage {
     uint32_t  width;             /**< Width of the texture in texels. */

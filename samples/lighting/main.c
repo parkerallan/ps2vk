@@ -33,17 +33,6 @@
         }                                                                 \
     } while (0)
 
-/* The first memory type allowed by typeBits that has every flag in flags. */
-static uint32_t memory_type(PvkPhysicalDevice physicalDevice, uint32_t typeBits, uint32_t flags)
-{
-    PvkPhysicalDeviceMemoryProperties memory;
-    pvkGetPhysicalDeviceMemoryProperties(physicalDevice, &memory);
-    for (uint32_t i = 0; i < memory.memoryTypeCount; i++)
-        if ((typeBits & (1u << i)) && (memory.memoryTypes[i].propertyFlags & flags) == flags)
-            return i;
-    return 0;
-}
-
 /* One vertex: position and normal, each a vec4. */
 typedef struct {
     float pos[4];
@@ -210,9 +199,12 @@ int main(void)
     CHECK(pvkCreateImage(device, &depthInfo, &depth));
     PvkMemoryRequirements depthReq;
     pvkGetImageMemoryRequirements(device, depth, &depthReq);
+    uint32_t depthMemoryType;
+    CHECK(pvklFindMemoryType(physicalDevice, depthReq.memoryTypeBits, PVK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                             &depthMemoryType));
     PvkMemoryAllocateInfo depthMemoryInfo = {
         .allocationSize  = depthReq.size,
-        .memoryTypeIndex = memory_type(physicalDevice, depthReq.memoryTypeBits, PVK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+        .memoryTypeIndex = depthMemoryType,
     };
     CHECK(pvkAllocateMemory(device, &depthMemoryInfo, &depthMemory));
     CHECK(pvkBindImageMemory(device, depth, depthMemory, 0));
@@ -220,9 +212,12 @@ int main(void)
     CHECK(pvkCreateImage(device, &rampInfo, &ramp));
     PvkMemoryRequirements rampReq;
     pvkGetImageMemoryRequirements(device, ramp, &rampReq);
+    uint32_t rampMemoryType;
+    CHECK(pvklFindMemoryType(physicalDevice, rampReq.memoryTypeBits, PVK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                             &rampMemoryType));
     PvkMemoryAllocateInfo rampMemoryInfo = {
         .allocationSize  = rampReq.size,
-        .memoryTypeIndex = memory_type(physicalDevice, rampReq.memoryTypeBits, PVK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+        .memoryTypeIndex = rampMemoryType,
     };
     CHECK(pvkAllocateMemory(device, &rampMemoryInfo, &rampMemory));
     CHECK(pvkBindImageMemory(device, ramp, rampMemory, 0));
@@ -242,9 +237,12 @@ int main(void)
     CHECK(pvkCreateBuffer(device, &bufferInfo, &vertexBuffer));
     PvkMemoryRequirements vertexBufferReq;
     pvkGetBufferMemoryRequirements(device, vertexBuffer, &vertexBufferReq);
+    uint32_t vertexBufferMemoryType;
+    CHECK(pvklFindMemoryType(physicalDevice, vertexBufferReq.memoryTypeBits, PVK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                             &vertexBufferMemoryType));
     PvkMemoryAllocateInfo vertexMemoryInfo = {
         .allocationSize  = vertexBufferReq.size,
-        .memoryTypeIndex = memory_type(physicalDevice, vertexBufferReq.memoryTypeBits, PVK_MEMORY_PROPERTY_HOST_VISIBLE_BIT),
+        .memoryTypeIndex = vertexBufferMemoryType,
     };
     CHECK(pvkAllocateMemory(device, &vertexMemoryInfo, &vertexMemory));
     CHECK(pvkBindBufferMemory(device, vertexBuffer, vertexMemory, 0));
@@ -256,9 +254,12 @@ int main(void)
     CHECK(pvkCreateBuffer(device, &indexInfo, &indexBuffer));
     PvkMemoryRequirements indexBufferReq;
     pvkGetBufferMemoryRequirements(device, indexBuffer, &indexBufferReq);
+    uint32_t indexBufferMemoryType;
+    CHECK(pvklFindMemoryType(physicalDevice, indexBufferReq.memoryTypeBits, PVK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                             &indexBufferMemoryType));
     PvkMemoryAllocateInfo indexMemoryInfo = {
         .allocationSize  = indexBufferReq.size,
-        .memoryTypeIndex = memory_type(physicalDevice, indexBufferReq.memoryTypeBits, PVK_MEMORY_PROPERTY_HOST_VISIBLE_BIT),
+        .memoryTypeIndex = indexBufferMemoryType,
     };
     CHECK(pvkAllocateMemory(device, &indexMemoryInfo, &indexMemory));
     CHECK(pvkBindBufferMemory(device, indexBuffer, indexMemory, 0));
@@ -272,9 +273,12 @@ int main(void)
     CHECK(pvkCreateBuffer(device, &cameraInfo, &cameraBuffer));
     PvkMemoryRequirements cameraBufferReq;
     pvkGetBufferMemoryRequirements(device, cameraBuffer, &cameraBufferReq);
+    uint32_t cameraBufferMemoryType;
+    CHECK(pvklFindMemoryType(physicalDevice, cameraBufferReq.memoryTypeBits, PVK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                             &cameraBufferMemoryType));
     PvkMemoryAllocateInfo cameraMemoryInfo = {
         .allocationSize  = cameraBufferReq.size,
-        .memoryTypeIndex = memory_type(physicalDevice, cameraBufferReq.memoryTypeBits, PVK_MEMORY_PROPERTY_HOST_VISIBLE_BIT),
+        .memoryTypeIndex = cameraBufferMemoryType,
     };
     CHECK(pvkAllocateMemory(device, &cameraMemoryInfo, &cameraMemory));
     CHECK(pvkBindBufferMemory(device, cameraBuffer, cameraMemory, 0));
@@ -290,9 +294,12 @@ int main(void)
     CHECK(pvkCreateBuffer(device, &lightInfo, &lightBuffer));
     PvkMemoryRequirements lightBufferReq;
     pvkGetBufferMemoryRequirements(device, lightBuffer, &lightBufferReq);
+    uint32_t lightBufferMemoryType;
+    CHECK(pvklFindMemoryType(physicalDevice, lightBufferReq.memoryTypeBits, PVK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                             &lightBufferMemoryType));
     PvkMemoryAllocateInfo lightMemoryInfo = {
         .allocationSize  = lightBufferReq.size,
-        .memoryTypeIndex = memory_type(physicalDevice, lightBufferReq.memoryTypeBits, PVK_MEMORY_PROPERTY_HOST_VISIBLE_BIT),
+        .memoryTypeIndex = lightBufferMemoryType,
     };
     CHECK(pvkAllocateMemory(device, &lightMemoryInfo, &lightMemory));
     CHECK(pvkBindBufferMemory(device, lightBuffer, lightMemory, 0));
@@ -306,9 +313,12 @@ int main(void)
     CHECK(pvkCreateBuffer(device, &rampBufferInfo, &rampBuffer));
     PvkMemoryRequirements rampBufferReq;
     pvkGetBufferMemoryRequirements(device, rampBuffer, &rampBufferReq);
+    uint32_t rampBufferMemoryType;
+    CHECK(pvklFindMemoryType(physicalDevice, rampBufferReq.memoryTypeBits, PVK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                             &rampBufferMemoryType));
     PvkMemoryAllocateInfo rampBufferMemoryInfo = {
         .allocationSize  = rampBufferReq.size,
-        .memoryTypeIndex = memory_type(physicalDevice, rampBufferReq.memoryTypeBits, PVK_MEMORY_PROPERTY_HOST_VISIBLE_BIT),
+        .memoryTypeIndex = rampBufferMemoryType,
     };
     CHECK(pvkAllocateMemory(device, &rampBufferMemoryInfo, &rampBufferMemory));
     CHECK(pvkBindBufferMemory(device, rampBuffer, rampBufferMemory, 0));

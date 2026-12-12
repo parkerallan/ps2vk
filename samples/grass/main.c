@@ -31,17 +31,6 @@
         }                                                                 \
     } while (0)
 
-/* The first memory type allowed by typeBits that has every flag in flags. */
-static uint32_t memory_type(PvkPhysicalDevice physicalDevice, uint32_t typeBits, uint32_t flags)
-{
-    PvkPhysicalDeviceMemoryProperties memory;
-    pvkGetPhysicalDeviceMemoryProperties(physicalDevice, &memory);
-    for (uint32_t i = 0; i < memory.memoryTypeCount; i++)
-        if ((typeBits & (1u << i)) && (memory.memoryTypes[i].propertyFlags & flags) == flags)
-            return i;
-    return 0;
-}
-
 /* Vulkan clip space: y points down, depth 0 (near) to 1 (far). */
 static void mat_perspective(float *m, float fovY, float aspect, float near, float far)
 {
@@ -170,9 +159,12 @@ int main(void)
     CHECK(pvkCreateImage(device, &depthInfo, &depth));
     PvkMemoryRequirements depthReq;
     pvkGetImageMemoryRequirements(device, depth, &depthReq);
+    uint32_t depthMemoryType;
+    CHECK(pvklFindMemoryType(physicalDevice, depthReq.memoryTypeBits, PVK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                             &depthMemoryType));
     PvkMemoryAllocateInfo depthMemoryInfo = {
         .allocationSize  = depthReq.size,
-        .memoryTypeIndex = memory_type(physicalDevice, depthReq.memoryTypeBits, PVK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+        .memoryTypeIndex = depthMemoryType,
     };
     CHECK(pvkAllocateMemory(device, &depthMemoryInfo, &depthMemory));
     CHECK(pvkBindImageMemory(device, depth, depthMemory, 0));
@@ -193,9 +185,12 @@ int main(void)
     CHECK(pvkCreateBuffer(device, &bladeInfo, &bladeBuffer));
     PvkMemoryRequirements bladeReq;
     pvkGetBufferMemoryRequirements(device, bladeBuffer, &bladeReq);
+    uint32_t bladeMemoryType;
+    CHECK(pvklFindMemoryType(physicalDevice, bladeReq.memoryTypeBits, PVK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                             &bladeMemoryType));
     PvkMemoryAllocateInfo bladeMemoryInfo = {
         .allocationSize  = bladeReq.size,
-        .memoryTypeIndex = memory_type(physicalDevice, bladeReq.memoryTypeBits, PVK_MEMORY_PROPERTY_HOST_VISIBLE_BIT),
+        .memoryTypeIndex = bladeMemoryType,
     };
     CHECK(pvkAllocateMemory(device, &bladeMemoryInfo, &bladeMemory));
     CHECK(pvkBindBufferMemory(device, bladeBuffer, bladeMemory, 0));
@@ -218,9 +213,12 @@ int main(void)
     CHECK(pvkCreateBuffer(device, &backdropInfo, &backdropBuffer));
     PvkMemoryRequirements backdropReq;
     pvkGetBufferMemoryRequirements(device, backdropBuffer, &backdropReq);
+    uint32_t backdropMemoryType;
+    CHECK(pvklFindMemoryType(physicalDevice, backdropReq.memoryTypeBits, PVK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                             &backdropMemoryType));
     PvkMemoryAllocateInfo backdropMemoryInfo = {
         .allocationSize  = backdropReq.size,
-        .memoryTypeIndex = memory_type(physicalDevice, backdropReq.memoryTypeBits, PVK_MEMORY_PROPERTY_HOST_VISIBLE_BIT),
+        .memoryTypeIndex = backdropMemoryType,
     };
     CHECK(pvkAllocateMemory(device, &backdropMemoryInfo, &backdropMemory));
     CHECK(pvkBindBufferMemory(device, backdropBuffer, backdropMemory, 0));

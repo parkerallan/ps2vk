@@ -24,17 +24,6 @@
         }                                                                 \
     } while (0)
 
-/* The first memory type allowed by typeBits that has every flag in flags. */
-static uint32_t memory_type(PvkPhysicalDevice physicalDevice, uint32_t typeBits, uint32_t flags)
-{
-    PvkPhysicalDeviceMemoryProperties memory;
-    pvkGetPhysicalDeviceMemoryProperties(physicalDevice, &memory);
-    for (uint32_t i = 0; i < memory.memoryTypeCount; i++)
-        if ((typeBits & (1u << i)) && (memory.memoryTypes[i].propertyFlags & flags) == flags)
-            return i;
-    return 0;
-}
-
 /* Clip-space position (Vulkan convention: y points down), then RGBA color. */
 static const float vertices[] = {
      0.0f, -0.6f, 0.5f, 1.0f,   1.0f, 0.0f, 0.0f, 1.0f,
@@ -92,9 +81,12 @@ int main(void)
     CHECK(pvkCreateBuffer(device, &bufferInfo, &vertexBuffer));
     PvkMemoryRequirements vertexBufferReq;
     pvkGetBufferMemoryRequirements(device, vertexBuffer, &vertexBufferReq);
+    uint32_t vertexBufferMemoryType;
+    CHECK(pvklFindMemoryType(physicalDevice, vertexBufferReq.memoryTypeBits, PVK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                             &vertexBufferMemoryType));
     PvkMemoryAllocateInfo vertexMemoryInfo = {
         .allocationSize  = vertexBufferReq.size,
-        .memoryTypeIndex = memory_type(physicalDevice, vertexBufferReq.memoryTypeBits, PVK_MEMORY_PROPERTY_HOST_VISIBLE_BIT),
+        .memoryTypeIndex = vertexBufferMemoryType,
     };
     CHECK(pvkAllocateMemory(device, &vertexMemoryInfo, &vertexMemory));
     CHECK(pvkBindBufferMemory(device, vertexBuffer, vertexMemory, 0));
@@ -106,9 +98,12 @@ int main(void)
     CHECK(pvkCreateBuffer(device, &indexInfo, &indexBuffer));
     PvkMemoryRequirements indexBufferReq;
     pvkGetBufferMemoryRequirements(device, indexBuffer, &indexBufferReq);
+    uint32_t indexBufferMemoryType;
+    CHECK(pvklFindMemoryType(physicalDevice, indexBufferReq.memoryTypeBits, PVK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                             &indexBufferMemoryType));
     PvkMemoryAllocateInfo indexMemoryInfo = {
         .allocationSize  = indexBufferReq.size,
-        .memoryTypeIndex = memory_type(physicalDevice, indexBufferReq.memoryTypeBits, PVK_MEMORY_PROPERTY_HOST_VISIBLE_BIT),
+        .memoryTypeIndex = indexBufferMemoryType,
     };
     CHECK(pvkAllocateMemory(device, &indexMemoryInfo, &indexMemory));
     CHECK(pvkBindBufferMemory(device, indexBuffer, indexMemory, 0));

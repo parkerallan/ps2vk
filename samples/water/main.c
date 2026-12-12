@@ -43,17 +43,6 @@
         }                                                                 \
     } while (0)
 
-/* The first memory type allowed by typeBits that has every flag in flags. */
-static uint32_t memory_type(PvkPhysicalDevice physicalDevice, uint32_t typeBits, uint32_t flags)
-{
-    PvkPhysicalDeviceMemoryProperties memory;
-    pvkGetPhysicalDeviceMemoryProperties(physicalDevice, &memory);
-    for (uint32_t i = 0; i < memory.memoryTypeCount; i++)
-        if ((typeBits & (1u << i)) && (memory.memoryTypes[i].propertyFlags & flags) == flags)
-            return i;
-    return 0;
-}
-
 /* A buffer in EE RAM of its own, mapped so the EE can fill it. */
 static PvkResult make_buffer(PvkPhysicalDevice physicalDevice, PvkDevice device, size_t size, PvkBuffer *buffer,
                              void **mapped)
@@ -61,14 +50,18 @@ static PvkResult make_buffer(PvkPhysicalDevice physicalDevice, PvkDevice device,
     PvkBufferCreateInfo info = { .size = size };
     PvkMemoryRequirements req;
     PvkDeviceMemory memory;
+    uint32_t memoryType;
     PvkResult res;
 
     if ((res = pvkCreateBuffer(device, &info, buffer)) != PVK_SUCCESS)
         return res;
     pvkGetBufferMemoryRequirements(device, *buffer, &req);
+    if ((res = pvklFindMemoryType(physicalDevice, req.memoryTypeBits, PVK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                                  &memoryType)) != PVK_SUCCESS)
+        return res;
     PvkMemoryAllocateInfo alloc = {
         .allocationSize  = req.size,
-        .memoryTypeIndex = memory_type(physicalDevice, req.memoryTypeBits, PVK_MEMORY_PROPERTY_HOST_VISIBLE_BIT),
+        .memoryTypeIndex = memoryType,
     };
     if ((res = pvkAllocateMemory(device, &alloc, &memory)) != PVK_SUCCESS ||
         (res = pvkBindBufferMemory(device, *buffer, memory, 0)) != PVK_SUCCESS)
@@ -170,9 +163,12 @@ int main(void)
     CHECK(pvkCreateImage(device, &depthInfo, &depth));
     PvkMemoryRequirements depthReq;
     pvkGetImageMemoryRequirements(device, depth, &depthReq);
+    uint32_t depthMemoryType;
+    CHECK(pvklFindMemoryType(physicalDevice, depthReq.memoryTypeBits, PVK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                             &depthMemoryType));
     PvkMemoryAllocateInfo depthMemoryInfo = {
         .allocationSize  = depthReq.size,
-        .memoryTypeIndex = memory_type(physicalDevice, depthReq.memoryTypeBits, PVK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+        .memoryTypeIndex = depthMemoryType,
     };
     CHECK(pvkAllocateMemory(device, &depthMemoryInfo, &depthMemory));
     CHECK(pvkBindImageMemory(device, depth, depthMemory, 0));
@@ -184,9 +180,12 @@ int main(void)
     CHECK(pvkCreateImage(device, &skyInfo, &sky));
     PvkMemoryRequirements skyReq;
     pvkGetImageMemoryRequirements(device, sky, &skyReq);
+    uint32_t skyMemoryType;
+    CHECK(pvklFindMemoryType(physicalDevice, skyReq.memoryTypeBits, PVK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                             &skyMemoryType));
     PvkMemoryAllocateInfo skyMemoryInfo = {
         .allocationSize  = skyReq.size,
-        .memoryTypeIndex = memory_type(physicalDevice, skyReq.memoryTypeBits, PVK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+        .memoryTypeIndex = skyMemoryType,
     };
     CHECK(pvkAllocateMemory(device, &skyMemoryInfo, &skyMemory));
     CHECK(pvkBindImageMemory(device, sky, skyMemory, 0));

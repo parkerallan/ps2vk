@@ -134,7 +134,7 @@ Declared in `ps2vk.h`, implemented in `src/ps2vk_lib.c`. The Vulkan column names
 | Status | Feature | Vulkan | ps2vk | PS2 implementation |
 | --- | --- | --- | --- | --- |
 | ✓ | Load shader: one call from file to module; all seven samples copy this | `vkCreateShaderModule` | `pvklLoadShader` | Reads a `.pvs` file from `host:` or `cdrom0:` into EE RAM, then `pvkCreateShaderModule` |
-| | Find memory type: the loop every allocation repeats | `vkGetPhysicalDeviceMemoryProperties`, `VkMemoryRequirements.memoryTypeBits` | `pvklFindMemoryType` | Picks the first type in the bits with the asked `PVK_MEMORY_PROPERTY_*` flags: EE RAM or GS VRAM |
+| ✓ | Find memory type: the loop every allocation repeats | `vkGetPhysicalDeviceMemoryProperties`, `VkMemoryRequirements.memoryTypeBits` | `pvklFindMemoryType` | Picks the first type in the bits with the asked `PVK_MEMORY_PROPERTY_*` flags: EE RAM or GS VRAM |
 | | Create buffer with data: four steps in one, for models with many meshes | `vkCreateBuffer`, `vkAllocateMemory`, `vkBindBufferMemory`, `vkMapMemory` | `pvklCreateBuffer` | 64-byte-aligned EE RAM, mapped, the data copied in, then unmapped |
 | ✓ | Load image: PNG to texels, keeping 256- and 16-color palettes | None | `pvklLoadImage`, `pvklFreeImage`, `PvklImage` | libpng (ps2sdk-ports); the caller names the texture format (CT32, CT24, CT16, T8, T4) and, for T8 and T4, the color table format (CT32, CT16); a 256- or 16-color PNG loaded as T8 or T4 takes a quarter or an eighth of CT32's VRAM |
 | | Generate mipmaps: distant textures stop shimmering | `vkCmdBlitImage` per level | `pvklGenerateMipmaps` | Box-filtered on the EE, each level uploaded as its own `PvkBufferImageCopy` region. *The GS samples mip levels but can't make them* |
