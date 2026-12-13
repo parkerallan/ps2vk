@@ -66,6 +66,7 @@
  *
  * Usage: shaderc [--listing] input.spv -o output_base
  */
+#include <ctype.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -5617,6 +5618,375 @@ static void emit_compute_tail(FILE *f, const Shader *sh, const char *sym)
     vu(f, "NOP", "NOP", NULL);
 }
 
+/* ---- body reordering: see order_body() ---- */
+
+#define ORD_MAX 512
+
+/* What an instruction reads and writes: bit 4 * n + field for VFn, then ACC's 4 fields, Q, the divider, I, memory. */
+typedef struct OrdSet {
+    uint64_t w[3];
+} OrdSet;
+
+enum { ORD_ACC = 128, ORD_Q = 132, ORD_DIV = 133, ORD_I = 134, ORD_MEM = 135 };
+
+/* Nonzero when both sets hold a field of one VF register. */
+static int ord_same_vf(const OrdSet *a, const OrdSet *b)
+{
+    int r;
+
+    for (r = 0; r < 32; r++)
+        if ((a->w[r / 16] >> (r % 16 * 4) & 15) && (b->w[r / 16] >> (r % 16 * 4) & 15))
+            return 1;
+    return 0;
+}
+
+typedef struct OrdInst {
+    char   text[48], comment[112];
+    int    lower, latency, done, time, priority;
+    OrdSet rd, wr;
+} OrdInst;
+
+static void ord_add(OrdSet *s, int bit)
+{
+    s->w[bit / 64] |= (uint64_t)1 << (bit % 64);
+}
+
+static int ord_hit(const OrdSet *a, const OrdSet *b)
+{
+    return (a->w[0] & b->w[0]) || (a->w[1] & b->w[1]) || (a->w[2] & b->w[2]);
+}
+
+/* Adds the fields `mask` of an operand such as VF05 or VF05x; 0 when the operand is no VF register. */
+static int ord_vf(OrdSet *s, const char *op, const char *mask)
+{
+    int reg, i;
+
+    if (strlen(op) < 4 || op[0] != 'V' || op[1] != 'F' || !isdigit((unsigned char)op[2]) || !isdigit((unsigned char)op[3]))
+        return 0;
+    reg = (op[2] - '0') * 10 + (op[3] - '0');
+    if (op[4] && (!strchr("xyzw", op[4]) || op[5]))
+        return 0;
+    if (!reg)
+        return 1; /* VF00 is constant */
+    if (op[4]) {
+        ord_add(s, reg * 4 + (int)(strchr("xyzw", op[4]) - "xyzw"));
+    } else {
+        for (i = 0; mask[i]; i++)
+            ord_add(s, reg * 4 + (int)(strchr("xyzw", mask[i]) - "xyzw"));
+    }
+    return 1;
+}
+
+/* Fills in what one instruction reads and writes; 0 for an instruction order_body() does not move. */
+static int ord_parse(OrdInst *in)
+{
+    static const char *bases[] = { "opmula", "opmsub", "madd", "msub", "mini", "max", "add", "sub", "mul" };
+    char name[16], mask[8] = "xyzw", ops[3][16] = { "", "", "" };
+    const char *p = in->text, *dot;
+    int n = 0, len, i, acc = 0;
+
+    memset(&in->rd, 0, sizeof(in->rd));
+    memset(&in->wr, 0, sizeof(in->wr));
+    in->latency = 4;
+    if (!strcmp(p, "NOP"))
+        return 1;
+    if (!strcmp(p, "waitq")) {
+        ord_add(&in->rd, ORD_DIV);
+        ord_add(&in->wr, ORD_Q);
+        in->latency = 1;
+        return 1;
+    }
+    len = (int)strcspn(p, " ");
+    if (len >= (int)sizeof(name) || !p[len])
+        return 0;
+    memcpy(name, p, (size_t)len);
+    name[len] = 0;
+    if ((dot = strchr(name, '.')) != NULL) {
+        if (strlen(dot + 1) > 4 || strspn(dot + 1, "xyzw") != strlen(dot + 1))
+            return 0;
+        strcpy(mask, dot + 1);
+        name[dot - name] = 0;
+    }
+    p += len + strspn(p + len, " ");
+    while (*p && n < 3) {
+        len = (int)strcspn(p, ",");
+        if (len >= 16)
+            return 0;
+        memcpy(ops[n], p, (size_t)len);
+        ops[n++][len] = 0;
+        p += len + (p[len] == ',');
+    }
+    if (*p)
+        return 0;
+
+    if (in->lower) {
+        if (!strcmp(name, "loi") && n == 1) {
+            ord_add(&in->wr, ORD_I);
+            in->latency = 1;
+            return 1;
+        }
+        if ((!strcmp(name, "lq") || !strcmp(name, "sq")) && n == 2 && strstr(ops[1], "(VI") && !strchr(ops[1], '+') &&
+            !strchr(ops[1], '-')) {
+            int store = name[0] == 's';
+            ord_add(store ? &in->wr : &in->rd, ORD_MEM);
+            in->latency = store ? 1 : 4;
+            return ord_vf(store ? &in->rd : &in->wr, ops[0], mask) && !ops[0][4];
+        }
+        if ((!strcmp(name, "move") || !strcmp(name, "mr32")) && n == 2)
+            return ord_vf(&in->wr, ops[0], mask) && ord_vf(&in->rd, ops[1], name[1] == 'r' ? "xyzw" : mask) &&
+                   !ops[0][4] && !ops[1][4];
+        if (!strcmp(name, "div") && n == 3 && !strcmp(ops[0], "Q")) {
+            ord_add(&in->wr, ORD_DIV);
+            ord_add(&in->wr, ORD_Q);
+            in->latency = 7;
+            return ord_vf(&in->rd, ops[1], "") && ord_vf(&in->rd, ops[2], "") && ops[1][4] && ops[2][4];
+        }
+        return 0;
+    }
+
+    if ((!strncmp(name, "ftoi", 4) || !strncmp(name, "itof", 4) || !strcmp(name, "abs")) && n == 2) {
+        if (name[0] != 'a' && strcmp(name + 4, "0") && strcmp(name + 4, "4") && strcmp(name + 4, "12") && strcmp(name + 4, "15"))
+            return 0;
+        return ord_vf(&in->wr, ops[0], mask) && ord_vf(&in->rd, ops[1], mask) && !ops[0][4] && !ops[1][4];
+    }
+    for (i = 0; i < (int)(sizeof(bases) / sizeof(bases[0])); i++)
+        if (!strncmp(name, bases[i], strlen(bases[i])))
+            break;
+    if (i == (int)(sizeof(bases) / sizeof(bases[0])) || n != 3)
+        return 0;
+    p = name + strlen(bases[i]);
+    if (i >= 6 || i == 2 || i == 3) { /* add, sub, mul, madd, msub have a form that writes ACC */
+        if (*p == 'a') {
+            acc = 1;
+            p++;
+        }
+    }
+    if (*p && (!strchr("iqxyzw", *p) || p[1]))
+        return 0;
+    if (i < 2 && strcmp(mask, "xyz"))
+        return 0;
+    if (i == 0)
+        acc = 1;
+    if (i == 1 || i == 2 || i == 3) /* opmsub, madd, msub read ACC */
+        for (len = 0; mask[len]; len++)
+            ord_add(&in->rd, ORD_ACC + (int)(strchr("xyzw", mask[len]) - "xyzw"));
+    if (acc != !strcmp(ops[0], "ACC"))
+        return 0;
+    if (acc) {
+        for (len = 0; mask[len]; len++)
+            ord_add(&in->wr, ORD_ACC + (int)(strchr("xyzw", mask[len]) - "xyzw"));
+        in->latency = 1;
+    } else if (!ord_vf(&in->wr, ops[0], mask) || ops[0][4]) {
+        return 0;
+    }
+    if (!ord_vf(&in->rd, ops[1], i < 2 ? "xyz" : mask) || ops[1][4])
+        return 0;
+    if (*p == 'i') {
+        ord_add(&in->rd, ORD_I);
+        return !strcmp(ops[2], "I");
+    }
+    if (*p == 'q') {
+        ord_add(&in->rd, ORD_Q);
+        return !strcmp(ops[2], "Q");
+    }
+    if (!ord_vf(&in->rd, ops[2], i < 2 ? "xyz" : mask))
+        return 0;
+    return *p ? ops[2][4] == *p : !ops[2][4];
+}
+
+/* Reorders the instructions of a shader body that is one straight run of float instructions, loads, stores and
+ * moves (the lines between ;@body and ;@end of the .vsm): an instruction goes as early as what it reads and
+ * writes allows, the one with the longest chain behind it first, so that fewer instructions read a register
+ * less than 4 cycles after the write, and a pair's upper and lower half are both used. Returns the pairs saved. */
+static int order_body(const char *path)
+{
+    static OrdInst in[ORD_MAX];
+    static char lines[ORD_MAX * 4][256];
+    static int ready[ORD_MAX];
+    FILE *f = fopen(path, "r");
+    int count = 0, first = -1, last = -1, n = 0, pairs = 0, emitted = 0, out = 0, time = 4, i, j, k, ok = 1;
+
+    if (!f)
+        fail("cannot read %s", path);
+    while (count < ORD_MAX * 4 && fgets(lines[count], sizeof(lines[0]), f)) {
+        if (!strncmp(lines[count], ";@body", 6))
+            first = count;
+        if (!strncmp(lines[count], ";@end", 5))
+            last = count;
+        count++;
+    }
+    if (!feof(f))
+        ok = 0; /* a longer program than this pass holds stays as it is */
+    fclose(f);
+
+    for (i = first + 1; ok && first >= 0 && i < last; i++) {
+        char tok[5][48], *semi = strchr(lines[i], ';'), *p = lines[i];
+        int t = 0, split;
+
+        if (lines[i][0] == ';')
+            continue; /* a comment line */
+        if (lines[i][0] != ' ' || n + 2 > ORD_MAX) {
+            ok = 0; /* a label: the body branches */
+            break;
+        }
+        while (t < 5) {
+            p += strspn(p, " \t\n");
+            if (!*p || p == semi)
+                break;
+            {
+                size_t len = strcspn(p, " \t\n");
+                if (len >= sizeof(tok[0])) {
+                    ok = 0;
+                    break;
+                }
+                memcpy(tok[t], p, len);
+                tok[t++][len] = 0;
+                p += len;
+            }
+        }
+        split = t && !strcmp(tok[0], "NOP") ? 1 : 2;
+        if (!ok || t < 2 || t > 4 || (t - split != 1 && t - split != 2)) {
+            ok = 0;
+            break;
+        }
+        pairs++;
+        for (k = 0; k < 2; k++) {
+            OrdInst *x = &in[n];
+            int from = k ? split : 0, words = k ? t - split : split;
+
+            memset(x, 0, sizeof(*x));
+            x->lower = k;
+            snprintf(x->text, sizeof(x->text), words == 2 ? "%-13s %s" : "%s", tok[from], words == 2 ? tok[from + 1] : "");
+            if (!ord_parse(x)) {
+                ok = 0;
+                break;
+            }
+            if (!strcmp(x->text, "NOP"))
+                continue;
+            if (semi) {
+                snprintf(x->comment, sizeof(x->comment), "%s", semi + 2);
+                x->comment[strcspn(x->comment, "\n")] = 0;
+                semi = NULL;
+            }
+            x->time = pairs;
+            n++;
+        }
+    }
+    if (!ok || first < 0 || last < first || !n)
+        goto strip;
+
+    /* The longest chain of reads behind each instruction, in cycles. */
+    for (i = n - 1; i >= 0; i--) {
+        OrdSet left;
+        in[i].priority = 1;
+        for (j = i + 1; j < n; j++) {
+            if (ord_hit(&in[i].wr, &in[j].rd) && in[i].latency + in[j].priority > in[i].priority) {
+                left = in[j].rd;
+                for (k = i + 1; k < j; k++) { /* a write between the two hides this one */
+                    left.w[0] &= ~in[k].wr.w[0];
+                    left.w[1] &= ~in[k].wr.w[1];
+                    left.w[2] &= ~in[k].wr.w[2];
+                }
+                if (ord_hit(&in[i].wr, &left))
+                    in[i].priority = in[i].latency + in[j].priority;
+            }
+        }
+        in[i].time = -1;
+    }
+
+    f = fopen(path, "w");
+    if (!f)
+        fail("cannot write %s", path);
+    for (i = 0; i <= first; i++)
+        if (i != first)
+            fputs(lines[i], f);
+    while (emitted < n) {
+        int pick[2] = { -1, -1 }, soonest = 1 << 30;
+
+        for (i = 0; i < n; i++) {
+            ready[i] = -1;
+            if (in[i].done)
+                continue;
+            ready[i] = 0;
+            for (j = 0; j < i; j++) {
+                int raw = ord_hit(&in[j].wr, &in[i].rd), waw = ord_hit(&in[j].wr, &in[i].wr);
+                int war = ord_hit(&in[j].rd, &in[i].wr);
+                if (!in[j].done && (raw || waw || war)) {
+                    ready[i] = -1; /* an earlier instruction must go first */
+                    break;
+                }
+                if (raw && in[j].time + in[j].latency > ready[i])
+                    ready[i] = in[j].time + in[j].latency;
+                if ((waw || war) && in[j].time + 1 > ready[i])
+                    ready[i] = in[j].time + 1;
+            }
+            if (ready[i] >= 0 && ready[i] < soonest)
+                soonest = ready[i];
+        }
+        if (soonest > time)
+            time = soonest; /* VU1 waits here whatever the order */
+        for (i = 0; i < n; i++)
+            if (ready[i] >= 0 && ready[i] <= time && (pick[0] < 0 || in[i].priority > in[pick[0]].priority))
+                pick[0] = i;
+        for (i = 0; i < n; i++) {
+            const OrdInst *a = &in[i < pick[0] ? i : pick[0]], *b = &in[i < pick[0] ? pick[0] : i];
+            if (ready[i] < 0 || ready[i] > time || i == pick[0] || in[i].lower == in[pick[0]].lower)
+                continue;
+            /* In one pair both halves read the registers as they were before the pair. */
+            if (ord_hit(&a->wr, &b->rd) || ord_hit(&a->wr, &b->wr))
+                continue;
+            /* VU1 drops the lower half's write when both halves write one VF register, whatever the fields. */
+            if (ord_same_vf(&a->wr, &b->wr))
+                continue;
+            if (pick[1] < 0 || in[i].priority > in[pick[1]].priority)
+                pick[1] = i;
+        }
+        {
+            const OrdInst *up = NULL, *lo = NULL;
+            char comment[240] = "";
+
+            for (k = 0; k < 2; k++) {
+                if (pick[k] < 0)
+                    continue;
+                in[pick[k]].done = 1;
+                in[pick[k]].time = time;
+                emitted++;
+                if (in[pick[k]].lower)
+                    lo = &in[pick[k]];
+                else
+                    up = &in[pick[k]];
+            }
+            if (up && up->comment[0])
+                snprintf(comment, sizeof(comment), "%s", up->comment);
+            if (lo && lo->comment[0])
+                snprintf(comment + strlen(comment), sizeof(comment) - strlen(comment), "%s%s", comment[0] ? "; " : "", lo->comment);
+            if (comment[0])
+                fprintf(f, "         %-40s %-40s ; %s\n", up ? up->text : "NOP", lo ? lo->text : "NOP", comment);
+            else
+                fprintf(f, "         %-40s %s\n", up ? up->text : "NOP", lo ? lo->text : "NOP");
+            out++;
+            time++;
+        }
+    }
+    for (i = last + 1; i < count; i++)
+        fputs(lines[i], f);
+    if (ferror(f) || fclose(f))
+        fail("cannot write %s", path);
+    return pairs - out;
+
+strip:
+    /* Not reordered: only the two marker lines go. */
+    f = fopen(path, "w");
+    if (!f)
+        fail("cannot write %s", path);
+    for (i = 0; i < count; i++)
+        if (i != first && i != last)
+            fputs(lines[i], f);
+    if (ferror(f) || fclose(f))
+        fail("cannot write %s", path);
+    return 0;
+}
+
 static void emit_vertex(const Shader *sh, const IdInfo *ids, const char *base, const char *sym)
 {
     FILE *f = open_out(base, ".vsm");
@@ -5815,17 +6185,26 @@ static void emit_vertex(const Shader *sh, const IdInfo *ids, const char *base, c
         snprintf(buf, sizeof(buf), "b             %s_body", sym);
         vu(f, "NOP", buf, "retargeted past the inputs that need nothing");
         vu(f, "NOP", "NOP", "branch delay slot");
+        /* One row per step, one pair per input: an input's next step comes inputCount cycles after the last. */
         for (i = 0; i < sh->inputCount; i++) {
             snprintf(buf, sizeof(buf), "itof0.xyzw    VF%02d,VF%02d", 10 + i, 10 + i);
-            vu(f, buf, "loi           0x3f800000", "integers to floats; I = UNORM/SNORM scale");
+            vu(f, buf, i == sh->inputCount - 1 ? "loi           0x3f800000" : "NOP",
+               i == sh->inputCount - 1 ? "integers to floats; I = the first input's UNORM/SNORM scale" : "integers to floats");
+        }
+        for (i = 0; i < sh->inputCount; i++) {
             snprintf(buf, sizeof(buf), "muli.xyzw     VF%02d,VF%02d,I", 10 + i, 10 + i);
-            vu(f, buf, "loi           0xbf800000", "scale; I = SNORM clamp");
+            vu(f, buf, i == sh->inputCount - 1 ? "loi           0xbf800000" : "loi           0x3f800000",
+               i == sh->inputCount - 1 ? "scale; I = SNORM clamp" : "scale; I = the next input's scale");
+        }
+        for (i = 0; i < sh->inputCount; i++) {
             snprintf(buf, sizeof(buf), "maxi.xyzw     VF%02d,VF%02d,I", 10 + i, 10 + i);
             vu(f, buf, "NOP", "clamp to -1");
+        }
+        for (i = 0; i < sh->inputCount; i++) {
             snprintf(buf, sizeof(buf), "mul.xyzw      VF%02d,VF00,VF00", 10 + i);
             vu(f, buf, "NOP", "components the format lacks: 0, w = 1");
         }
-        fprintf(f, "%s_body:\n", sym);
+        fprintf(f, "%s_body:\n;@body\n", sym);
     } else {
         emit_compute_loops(f, sh, sym);
     }
@@ -5991,6 +6370,7 @@ static void emit_vertex(const Shader *sh, const IdInfo *ids, const char *base, c
             snprintf(buf2, sizeof(buf2), "texture coordinate output, location %d", sh->texcoordLocation);
             vu(f, "NOP", buf, buf2);
         }
+        fprintf(f, ";@end\n");
         if (sh->fogValue) {
             /* The fog amount rides in VF22's w field, which the position leaves free. */
             char c = "xyzw"[ids[sh->fogValue].comp];
@@ -6002,52 +6382,47 @@ static void emit_vertex(const Shader *sh, const IdInfo *ids, const char *base, c
 
         g_epilogue = g_pairs;
         fprintf(f, "; epilogue: perspective divide, viewport, GS formats, store\n");
-        if (sh->texcoordValue) {
-            snprintf(buf, sizeof(buf), "ilw.w         VI13,%d(VI01)", PVK_VU1_INPUT_COUNT);
-            vu(f, "NOP", buf, "1 = UV in texels (PRIM.FST)");
-        }
-        vu(f, "NOP", "div           Q,VF00w,VF20w", "Q = 1 / w");
-        vu(f, "NOP", "waitq", NULL);
-        vu(f, "mulq.xyz      VF22,VF20,Q", "NOP", NULL);
-        if (sh->texcoordValue) {
-            /* The GS interpolates S/w, T/w and Q = 1/w and divides per pixel, which
-             * makes the texture perspective correct. With FST it takes U, V in
-             * 12.4 texels as is. */
-            snprintf(buf, sizeof(buf), "ibne          VI13,VI00,%s_uv", sym);
-            vu(f, "NOP", buf, NULL);
-            vu(f, "NOP", "NOP", "branch delay slot");
-            snprintf(buf, sizeof(buf), "mulq.xy       VF%02d,VF%02d,Q", PVK_VU1_TEXCOORD_REG, PVK_VU1_TEXCOORD_REG);
-            vu(f, buf, "NOP", "S / w, T / w");
-            snprintf(buf, sizeof(buf), "b             %s_st", sym);
-            vu(f, "NOP", buf, NULL);
-            snprintf(buf, sizeof(buf), "addq.z        VF%02d,VF00,Q", PVK_VU1_TEXCOORD_REG);
-            vu(f, buf, "NOP", "delay slot: Q = 1 / w");
-            fprintf(f, "%s_uv:\n", sym);
-            snprintf(buf, sizeof(buf), "ftoi4.xy      VF%02d,VF%02d", PVK_VU1_TEXCOORD_REG, PVK_VU1_TEXCOORD_REG);
-            vu(f, buf, "NOP", "U, V to 12.4 fixed point");
-            fprintf(f, "%s_st:\n", sym);
-        }
-        vu(f, "mul.xyz       VF22,VF22,VF01", "NOP", "viewport scale");
-        vu(f, "add.xyz       VF22,VF22,VF02", "NOP", "viewport offset");
-        vu(f, "ftoi4.xy      VF23,VF22", "NOP", "x, y to 12.4 fixed point");
-        vu(f, "ftoi0.z       VF23,VF22", "NOP", "z to integer depth");
-        vu(f, "mul.xyzw      VF24,VF21,VF03", "NOP", "color 0..1 to GS range");
-        vu(f, "ftoi0.xyzw    VF24,VF24", "NOP", NULL);
-        if (sh->fogValue) {
-            vu(f, "miniw.w       VF22,VF22,VF00w", "NOP", "fog not above 1");
-            vu(f, "mulx.w        VF22,VF22,VF03x", "NOP", "fog 0..1 to 0..255");
-            vu(f, "ftoi4.w       VF22,VF22", "NOP", "the FOG register's F field starts at bit 4 of w");
-        }
         {
-            /* [ST,] RGBAQ, [FOG,] XYZ2 */
+            /* [ST,] RGBAQ, [FOG,] XYZ2. The color and fog go in the divider's 7 cycles, and every
+             * pair reads registers written 4 or more cycles before where the chain allows. */
             int st = sh->texcoordValue ? 1 : 0, fog = sh->fogValue ? 1 : 0;
+            char rgbaq[64], stq[64];
 
+            snprintf(rgbaq, sizeof(rgbaq), "sq            VF24,%d(VI05)", st);
+            snprintf(stq, sizeof(stq), "sq            VF%02d,0(VI05)", PVK_VU1_TEXCOORD_REG);
+            vu(f, "mul.xyz       VF22,VF20,VF01", "div           Q,VF00w,VF20w", "position * viewport scale; Q = 1 / w");
+            snprintf(buf, sizeof(buf), "ilw.w         VI13,%d(VI01)", PVK_VU1_INPUT_COUNT);
+            vu(f, "mul.xyzw      VF24,VF21,VF03", st ? buf : "NOP",
+               st ? "color 0..1 to GS range; 1 = UV in texels (PRIM.FST)" : "color 0..1 to GS range");
+            if (fog)
+                vu(f, "miniw.w       VF22,VF22,VF00w", "NOP", "fog not above 1");
+            vu(f, "mulaw.xyz     ACC,VF02,VF00w", "NOP", "ACC = viewport offset");
+            if (fog)
+                vu(f, "mulx.w        VF22,VF22,VF03x", "NOP", "fog 0..1 to 0..255");
+            vu(f, "ftoi0.xyzw    VF24,VF24", "waitq", NULL);
             if (st) {
-                snprintf(buf, sizeof(buf), "sq            VF%02d,0(VI05)", PVK_VU1_TEXCOORD_REG);
-                vu(f, "NOP", buf, "ST (and Q), or UV");
+                /* The GS interpolates S/w, T/w and Q = 1/w and divides per pixel, which
+                 * makes the texture perspective correct. With FST it takes U, V in
+                 * 12.4 texels as is. */
+                snprintf(buf, sizeof(buf), "ibne          VI13,VI00,%s_uv", sym);
+                vu(f, "maddq.xyz     VF22,VF22,Q", buf, "position * scale / w + offset");
+                vu(f, "NOP", rgbaq, "delay slot: RGBAQ");
+                snprintf(buf, sizeof(buf), "mulq.xy       VF%02d,VF%02d,Q", PVK_VU1_TEXCOORD_REG, PVK_VU1_TEXCOORD_REG);
+                snprintf(buf2, sizeof(buf2), "b             %s_st", sym);
+                vu(f, buf, buf2, "S / w, T / w");
+                snprintf(buf, sizeof(buf), "addq.z        VF%02d,VF00,Q", PVK_VU1_TEXCOORD_REG);
+                vu(f, buf, "NOP", "delay slot: Q = 1 / w");
+                fprintf(f, "%s_uv:\n", sym);
+                snprintf(buf, sizeof(buf), "ftoi4.xy      VF%02d,VF%02d", PVK_VU1_TEXCOORD_REG, PVK_VU1_TEXCOORD_REG);
+                vu(f, buf, "NOP", "U, V to 12.4 fixed point");
+                fprintf(f, "%s_st:\n", sym);
+            } else {
+                vu(f, "maddq.xyz     VF22,VF22,Q", rgbaq, "position * scale / w + offset; RGBAQ");
             }
-            snprintf(buf, sizeof(buf), "sq            VF24,%d(VI05)", st);
-            vu(f, "NOP", buf, "RGBAQ");
+            if (fog)
+                vu(f, "ftoi4.w       VF22,VF22", "NOP", "the FOG register's F field starts at bit 4 of w");
+            vu(f, "ftoi4.xy      VF23,VF22", "NOP", "x, y to 12.4 fixed point");
+            vu(f, "ftoi0.z       VF23,VF22", st ? stq : "NOP", st ? "z to integer depth; ST (and Q), or UV" : "z to integer depth");
             if (fog) {
                 snprintf(buf, sizeof(buf), "sq            VF22,%d(VI05)", st + 1);
                 vu(f, "NOP", buf, "FOG");
@@ -6089,6 +6464,16 @@ static void emit_vertex(const Shader *sh, const IdInfo *ids, const char *base, c
     for (i = 0; i < g_specCount; i++)
         fprintf(f, "\t\t.global\t%s_Spec%d\n", sym, i);
     fclose(f);
+    if (!compute) {
+        char vsm[1100];
+        int saved;
+
+        snprintf(vsm, sizeof(vsm), "%s.vsm", base);
+        saved = order_body(vsm);
+        g_epilogue -= saved;
+        g_next     -= saved;
+        g_kick     -= saved;
+    }
 
     {
         PvkPvsHeader h;

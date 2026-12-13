@@ -1,7 +1,7 @@
 name = tess_triangle.tese
 entryPoint = main
 stage = tessellation evaluation
-codeWords = 244
+codeWords = 236
 convertWord = 70
 clamps =
 tessDomain = 0
@@ -79,49 +79,43 @@ tess_triangle_tese_fetch:
 tess_triangle_tese_Convert:
          NOP                                      b             tess_triangle_tese_body    ; retargeted past the inputs that need nothing
          NOP                                      NOP                                      ; branch delay slot
-         itof0.xyzw    VF10,VF10                  loi           0x3f800000                 ; integers to floats; I = UNORM/SNORM scale
+         itof0.xyzw    VF10,VF10                  loi           0x3f800000                 ; integers to floats; I = the first input's UNORM/SNORM scale
          muli.xyzw     VF10,VF10,I                loi           0xbf800000                 ; scale; I = SNORM clamp
          maxi.xyzw     VF10,VF10,I                NOP                                      ; clamp to -1
          mul.xyzw      VF10,VF00,VF00             NOP                                      ; components the format lacks: 0, w = 1
 tess_triangle_tese_body:
-; shader body
          NOP                                      lq            VF05,768(VI00)             ; line 16: tessellation input read
-         mulx.xyzw     VF05,VF05,VF10x            NOP                                      ; line 16: OpVectorTimesScalar (vector * scalar)
          NOP                                      lq            VF06,776(VI00)             ; line 16: tessellation input read
-         muly.xyzw     VF06,VF06,VF10y            NOP                                      ; line 16: OpVectorTimesScalar (vector * scalar)
+         NOP                                      lq            VF07,777(VI00)             ; line 19: tessellation input read
+         NOP                                      lq            VF08,5(VI00)               ; push constants, bytes 16..31
+         mulx.xyzw     VF05,VF05,VF10x            lq            VF09,6(VI00)               ; line 16: OpVectorTimesScalar (vector * scalar); push constants, bytes 32..47
+         muly.xyzw     VF06,VF06,VF10y            lq            VF11,7(VI00)               ; line 16: OpVectorTimesScalar (vector * scalar); push constants, bytes 48..63
+         muly.xyzw     VF07,VF07,VF10y            NOP                                      ; line 19: OpVectorTimesScalar (vector * scalar)
          add.xyzw      VF05,VF05,VF06             NOP                                      ; line 16: OpFAdd (addition)
          NOP                                      lq            VF06,784(VI00)             ; line 17: tessellation input read
          mulz.xyzw     VF06,VF06,VF10z            NOP                                      ; line 17: OpVectorTimesScalar (vector * scalar)
          add.xyzw      VF05,VF05,VF06             NOP                                      ; line 17: OpFAdd (addition)
          NOP                                      lq            VF06,769(VI00)             ; line 19: tessellation input read
          mulx.xyzw     VF06,VF06,VF10x            NOP                                      ; line 19: OpVectorTimesScalar (vector * scalar)
-         NOP                                      lq            VF07,777(VI00)             ; line 19: tessellation input read
-         muly.xyzw     VF07,VF07,VF10y            NOP                                      ; line 19: OpVectorTimesScalar (vector * scalar)
          add.xyzw      VF06,VF06,VF07             NOP                                      ; line 19: OpFAdd (addition)
          NOP                                      lq            VF07,785(VI00)             ; line 19: tessellation input read
          mulz.xyzw     VF07,VF07,VF10z            NOP                                      ; line 19: OpVectorTimesScalar (vector * scalar)
          add.xyzw      VF06,VF06,VF07             NOP                                      ; line 19: OpFAdd (addition)
          NOP                                      lq            VF07,4(VI00)               ; push constants, bytes 0..15
-         NOP                                      lq            VF08,5(VI00)               ; push constants, bytes 16..31
-         NOP                                      lq            VF09,6(VI00)               ; push constants, bytes 32..47
-         NOP                                      lq            VF11,7(VI00)               ; push constants, bytes 48..63
+         NOP                                      move.xyzw     VF21,VF06                  ; color output, location 0
          mulax.xyzw    ACC,VF07,VF05x             NOP                                      ; line 20: OpMatrixTimesVector (matrix * vector)
          madday.xyzw   ACC,VF08,VF05y             NOP
          maddaz.xyzw   ACC,VF09,VF05z             NOP
          maddw.xyzw    VF05,VF11,VF05w            NOP
          NOP                                      move.xyzw     VF20,VF05                  ; gl_Position
-         NOP                                      move.xyzw     VF21,VF06                  ; color output, location 0
 ; epilogue: perspective divide, viewport, GS formats, store
-         NOP                                      div           Q,VF00w,VF20w              ; Q = 1 / w
-         NOP                                      waitq
-         mulq.xyz      VF22,VF20,Q                NOP
-         mul.xyz       VF22,VF22,VF01             NOP                                      ; viewport scale
-         add.xyz       VF22,VF22,VF02             NOP                                      ; viewport offset
+         mul.xyz       VF22,VF20,VF01             div           Q,VF00w,VF20w              ; position * viewport scale; Q = 1 / w
+         mul.xyzw      VF24,VF21,VF03             NOP                                      ; color 0..1 to GS range
+         mulaw.xyz     ACC,VF02,VF00w             NOP                                      ; ACC = viewport offset
+         ftoi0.xyzw    VF24,VF24                  waitq
+         maddq.xyz     VF22,VF22,Q                sq            VF24,0(VI05)               ; position * scale / w + offset; RGBAQ
          ftoi4.xy      VF23,VF22                  NOP                                      ; x, y to 12.4 fixed point
          ftoi0.z       VF23,VF22                  NOP                                      ; z to integer depth
-         mul.xyzw      VF24,VF21,VF03             NOP                                      ; color 0..1 to GS range
-         ftoi0.xyzw    VF24,VF24                  NOP
-         NOP                                      sq            VF24,0(VI05)               ; RGBAQ
 ; culling: test the triangle this vertex completes
          sub.w         VF23,VF00,VF00             isubiu        VI11,VI11,1                ; ADC off; one vertex closer to a triangle
          NOP                                      ibeq          VI12,VI00,tess_triangle_tese_xyz ; no culling

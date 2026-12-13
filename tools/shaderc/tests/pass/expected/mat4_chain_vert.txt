@@ -1,7 +1,7 @@
 name = mat4_chain.vert
 entryPoint = main
 stage = vertex
-codeWords = 228
+codeWords = 216
 convertWord = 70
 clamps =
 inputLocations = 0
@@ -75,41 +75,33 @@ mat4_chain_vert_fetch:
 mat4_chain_vert_Convert:
          NOP                                      b             mat4_chain_vert_body       ; retargeted past the inputs that need nothing
          NOP                                      NOP                                      ; branch delay slot
-         itof0.xyzw    VF10,VF10                  loi           0x3f800000                 ; integers to floats; I = UNORM/SNORM scale
+         itof0.xyzw    VF10,VF10                  loi           0x3f800000                 ; integers to floats; I = the first input's UNORM/SNORM scale
          muli.xyzw     VF10,VF10,I                loi           0xbf800000                 ; scale; I = SNORM clamp
          maxi.xyzw     VF10,VF10,I                NOP                                      ; clamp to -1
          mul.xyzw      VF10,VF00,VF00             NOP                                      ; components the format lacks: 0, w = 1
 mat4_chain_vert_body:
-; shader body
          NOP                                      lq            VF05,4(VI00)               ; push constants, bytes 0..15
          NOP                                      lq            VF06,5(VI00)               ; push constants, bytes 16..31
          NOP                                      lq            VF07,6(VI00)               ; push constants, bytes 32..47
          NOP                                      lq            VF08,7(VI00)               ; push constants, bytes 48..63
-         mulax.xyzw    ACC,VF05,VF10x             NOP                                      ; line 15: OpMatrixTimesVector (matrix * vector)
-         madday.xyzw   ACC,VF06,VF10y             NOP
-         maddaz.xyzw   ACC,VF07,VF10z             NOP
-         maddw.xyzw    VF05,VF08,VF10w            NOP
-         NOP                                      lq            VF06,8(VI00)               ; push constants, bytes 64..79
-         NOP                                      lq            VF07,9(VI00)               ; push constants, bytes 80..95
+         mulax.xyzw    ACC,VF05,VF10x             lq            VF09,11(VI00)              ; line 15: OpMatrixTimesVector (matrix * vector); push constants, bytes 112..127
+         madday.xyzw   ACC,VF06,VF10y             move.xyzw     VF21,VF00                  ; no color output: black
+         maddaz.xyzw   ACC,VF07,VF10z             lq            VF06,8(VI00)               ; push constants, bytes 64..79
+         maddw.xyzw    VF05,VF08,VF10w            lq            VF07,9(VI00)               ; push constants, bytes 80..95
          NOP                                      lq            VF08,10(VI00)              ; push constants, bytes 96..111
-         NOP                                      lq            VF09,11(VI00)              ; push constants, bytes 112..127
          mulax.xyzw    ACC,VF06,VF05x             NOP                                      ; line 15: OpMatrixTimesVector (matrix * vector)
          madday.xyzw   ACC,VF07,VF05y             NOP
          maddaz.xyzw   ACC,VF08,VF05z             NOP
          maddw.xyzw    VF05,VF09,VF05w            NOP
          NOP                                      move.xyzw     VF20,VF05                  ; gl_Position
-         NOP                                      move.xyzw     VF21,VF00                  ; no color output: black
 ; epilogue: perspective divide, viewport, GS formats, store
-         NOP                                      div           Q,VF00w,VF20w              ; Q = 1 / w
-         NOP                                      waitq
-         mulq.xyz      VF22,VF20,Q                NOP
-         mul.xyz       VF22,VF22,VF01             NOP                                      ; viewport scale
-         add.xyz       VF22,VF22,VF02             NOP                                      ; viewport offset
+         mul.xyz       VF22,VF20,VF01             div           Q,VF00w,VF20w              ; position * viewport scale; Q = 1 / w
+         mul.xyzw      VF24,VF21,VF03             NOP                                      ; color 0..1 to GS range
+         mulaw.xyz     ACC,VF02,VF00w             NOP                                      ; ACC = viewport offset
+         ftoi0.xyzw    VF24,VF24                  waitq
+         maddq.xyz     VF22,VF22,Q                sq            VF24,0(VI05)               ; position * scale / w + offset; RGBAQ
          ftoi4.xy      VF23,VF22                  NOP                                      ; x, y to 12.4 fixed point
          ftoi0.z       VF23,VF22                  NOP                                      ; z to integer depth
-         mul.xyzw      VF24,VF21,VF03             NOP                                      ; color 0..1 to GS range
-         ftoi0.xyzw    VF24,VF24                  NOP
-         NOP                                      sq            VF24,0(VI05)               ; RGBAQ
 ; culling: test the triangle this vertex completes
          sub.w         VF23,VF00,VF00             isubiu        VI11,VI11,1                ; ADC off; one vertex closer to a triangle
          NOP                                      ibeq          VI12,VI00,mat4_chain_vert_xyz ; no culling

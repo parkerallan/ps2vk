@@ -1,9 +1,11 @@
 /*
  * ps2vk lighting sample: a slowly turning sphere lit by a directional light
- * that orbits it. The camera matrix and the light live in two uniform buffers
- * in one descriptor set; the light's buffer is rewritten every frame, and the
- * draw reads it when the command buffer is submitted. The model rotation and
- * material color are push constants. The vertex shader computes the dot
+ * that orbits it. The camera matrix, the light and the model rotation live in
+ * three uniform buffers in one descriptor set; the light's and the rotation's
+ * buffers are rewritten every frame, and the draw reads them when the command
+ * buffer is submitted. The material color is a push constant. The draw is
+ * recorded once per swapchain image and the recording is submitted every
+ * frame. The vertex shader computes the dot
  * product of normal and light per vertex; the lit intensity comes from a ramp
  * texture the GS looks up per pixel, so the day/night line stays a clean curve.
  * The ramp is uploaded on the transfer queue (the GIF DMA channel, PATH3) and
@@ -49,9 +51,12 @@ typedef struct {
     float color[4];
 } Light;
 
-/* The push constant block. */
 typedef struct {
     MATRIX model;
+} Object;
+
+/* The push constant block. */
+typedef struct {
     float material[4];
 } Push;
 
@@ -133,7 +138,9 @@ int main(void)
     PvkImageView views[2], depthView, rampView;
     PvkSampler rampSampler;
     uint32_t imageCount = 2;
-    PvkBuffer vertexBuffer, indexBuffer, cameraBuffer, lightBuffer, rampBuffer;
+    PvkBuffer vertexBuffer, indexBuffer, cameraBuffer, lightBuffer, objectBuffer, rampBuffer;
+    PvkDeviceMemory objectMemory;
+    Object *object;
     PvkDeviceMemory depthMemory, rampMemory, vertexMemory, indexMemory, cameraMemory, lightMemory, rampBufferMemory;
     PvkShaderModule vs, fs;
     PvkDescriptorSetLayout setLayout;
@@ -142,7 +149,7 @@ int main(void)
     PvkPipelineLayout layout;
     PvkPipeline pipeline;
     PvkCommandPool commandPool, transferPool;
-    PvkCommandBuffer cmd, uploadCmd;
+    PvkCommandBuffer cmds[2], acquireCmd, uploadCmd;
     PvkFence fence;
     PvkSemaphore imageAvailable, renderDone, rampUploaded;
     PvkQueue transferQueue;
@@ -308,6 +315,24 @@ int main(void)
     memset(light, 0, sizeof(*light));
     light->color[0] = 1.0f; light->color[1] = 0.95f; light->color[2] = 0.85f; light->color[3] = 1.0f;
 
+    /* The model rotation stays mapped too and is rewritten every frame. */
+    PvkBufferCreateInfo objectInfo = { .size = sizeof(Object) };
+    CHECK(pvkCreateBuffer(device, &objectInfo, &objectBuffer));
+    PvkMemoryRequirements objectBufferReq;
+    pvkGetBufferMemoryRequirements(device, objectBuffer, &objectBufferReq);
+    uint32_t objectBufferMemoryType;
+    CHECK(pvklFindMemoryType(physicalDevice, objectBufferReq.memoryTypeBits, PVK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                             &objectBufferMemoryType));
+    PvkMemoryAllocateInfo objectMemoryInfo = {
+        .allocationSize  = objectBufferReq.size,
+        .memoryTypeIndex = objectBufferMemoryType,
+    };
+    CHECK(pvkAllocateMemory(device, &objectMemoryInfo, &objectMemory));
+    CHECK(pvkBindBufferMemory(device, objectBuffer, objectMemory, 0));
+    CHECK(pvkMapMemory(device, objectMemory, 0, sizeof(Object), &mapped));
+    object = mapped;
+    memset(object, 0, sizeof(*object));
+
     /* The ramp's pixels: a staging buffer, uploaded once below. */
     PvkBufferCreateInfo rampBufferInfo = { .size = RAMP_WIDTH * RAMP_HEIGHT * 4 };
     CHECK(pvkCreateBuffer(device, &rampBufferInfo, &rampBuffer));
@@ -336,8 +361,8 @@ int main(void)
         { .location = 1, .format = PVK_FORMAT_R32G32B32A32_SFLOAT, .offset = 16 },
     };
 
-    /* Set 0: the camera at binding 0 and the light at binding 1, read by the
-     * vertex shader; the ramp at binding 2, sampled by the fragment shader. */
+    /* Set 0: the camera at binding 0, the light at binding 1 and the model rotation at binding 3,
+     * read by the vertex shader; the ramp at binding 2, sampled by the fragment shader. */
     PvkDescriptorSetLayoutBinding bindings[] = {
         { .binding = 0, .descriptorType = PVK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
           .descriptorCount = 1, .stageFlags = PVK_SHADER_STAGE_VERTEX },
@@ -345,8 +370,10 @@ int main(void)
           .descriptorCount = 1, .stageFlags = PVK_SHADER_STAGE_VERTEX },
         { .binding = 2, .descriptorType = PVK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
           .descriptorCount = 1, .stageFlags = PVK_SHADER_STAGE_FRAGMENT },
+        { .binding = 3, .descriptorType = PVK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+          .descriptorCount = 1, .stageFlags = PVK_SHADER_STAGE_VERTEX },
     };
-    PvkDescriptorSetLayoutCreateInfo setLayoutInfo = { .bindingCount = 3, .bindings = bindings };
+    PvkDescriptorSetLayoutCreateInfo setLayoutInfo = { .bindingCount = 4, .bindings = bindings };
     CHECK(pvkCreateDescriptorSetLayout(device, &setLayoutInfo, &setLayout));
 
     PvkPushConstantRange pushRange = { .stageFlags = PVK_SHADER_STAGE_VERTEX, .offset = 0, .size = sizeof(Push) };
@@ -357,7 +384,7 @@ int main(void)
     CHECK(pvkCreatePipelineLayout(device, &layoutInfo, &layout));
 
     PvkDescriptorPoolSize poolSizes[] = {
-        { .type = PVK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 2 },
+        { .type = PVK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 3 },
         { .type = PVK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1 },
     };
     PvkDescriptorPoolCreateInfo poolInfo = { .maxSets = 1, .poolSizeCount = 2, .poolSizes = poolSizes };
@@ -368,6 +395,7 @@ int main(void)
     CHECK(pvkAllocateDescriptorSets(device, &setInfo, &descriptorSet));
     PvkDescriptorBufferInfo cameraDescriptor = { .buffer = cameraBuffer, .offset = 0, .range = PVK_WHOLE_SIZE };
     PvkDescriptorBufferInfo lightDescriptor  = { .buffer = lightBuffer,  .offset = 0, .range = PVK_WHOLE_SIZE };
+    PvkDescriptorBufferInfo objectDescriptor = { .buffer = objectBuffer, .offset = 0, .range = PVK_WHOLE_SIZE };
     PvkDescriptorImageInfo rampDescriptor = { .sampler = rampSampler, .imageView = rampView };
     PvkWriteDescriptorSet writes[] = {
         { .dstSet = descriptorSet, .dstBinding = 0,
@@ -376,8 +404,10 @@ int main(void)
           .descriptorType = PVK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .bufferInfo = &lightDescriptor },
         { .dstSet = descriptorSet, .dstBinding = 2,
           .descriptorType = PVK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .imageInfo = &rampDescriptor },
+        { .dstSet = descriptorSet, .dstBinding = 3,
+          .descriptorType = PVK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .bufferInfo = &objectDescriptor },
     };
-    pvkUpdateDescriptorSets(device, 3, writes);
+    pvkUpdateDescriptorSets(device, 4, writes);
 
     /* The lighting switch. The shader's default is lit; set LIGHTING_OFF to
      * build the pipeline with the lighting off instead. The value becomes an
@@ -410,13 +440,16 @@ int main(void)
     };
     CHECK(pvkCreateGraphicsPipeline(device, NULL, &pipelineInfo, &pipeline));
 
-    /* A pool records for the queue family it was created for. */
-    PvkCommandPoolCreateInfo commandPoolInfo = { .flags = 0, .queueFamilyIndex = graphicsFamily };
+    /* A pool records for the queue family it was created for. It holds every recording at once:
+     * the draw for each swapchain image and the acquire barrier. */
+    PvkCommandPoolCreateInfo commandPoolInfo = { .flags = 0, .queueFamilyIndex = graphicsFamily, .maxQwords = 3 * 4096 };
     CHECK(pvkCreateCommandPool(device, &commandPoolInfo, &commandPool));
     PvkCommandBufferAllocateInfo cmdInfo = {
-        .commandPool = commandPool, .level = PVK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1,
+        .commandPool = commandPool, .level = PVK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 2,
     };
-    CHECK(pvkAllocateCommandBuffers(device, &cmdInfo, &cmd));
+    CHECK(pvkAllocateCommandBuffers(device, &cmdInfo, cmds));
+    cmdInfo.commandBufferCount = 1;
+    CHECK(pvkAllocateCommandBuffers(device, &cmdInfo, &acquireCmd));
     PvkCommandPoolCreateInfo transferPoolInfo = { .flags = 0, .queueFamilyIndex = transferFamily };
     CHECK(pvkCreateCommandPool(device, &transferPoolInfo, &transferPool));
     PvkCommandBufferAllocateInfo uploadInfo = {
@@ -473,49 +506,32 @@ int main(void)
 
     printf("lighting: running\n");
 
-    for (unsigned frame = 0;; frame++) {
-        uint32_t imageIndex;
-        VECTOR spin = { 0.4f, (float)frame * 0.01f, 0.0f, 0.0f };
-        float orbit;
+    /* Recorded once, submitted once in front of the first frame's draw. */
+    CHECK(pvkBeginCommandBuffer(acquireCmd, &beginInfo));
+        /* Acquire: the graphics family takes the ramp over before the first draw samples it.
+         * On the PS2 this barrier records a VIF FLUSHA and a GS TEXFLUSH. */
+        PvkImageMemoryBarrier acquire = {
+            .srcAccessMask       = 0,
+            .dstAccessMask       = PVK_ACCESS_SHADER_READ_BIT,
+            .oldLayout           = PVK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .newLayout           = PVK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .srcQueueFamilyIndex = transferFamily,
+            .dstQueueFamilyIndex = graphicsFamily,
+            .image               = ramp,
+            .subresourceRange    = { .aspectMask = PVK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1 },
+        };
+        pvkCmdPipelineBarrier(acquireCmd, PVK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, PVK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0,
+                              0, NULL, 0, NULL, 1, &acquire);
+    CHECK(pvkEndCommandBuffer(acquireCmd));
+
+    /* Recorded once: one command buffer per swapchain image, submitted every frame the image is acquired. */
+    for (uint32_t i = 0; i < imageCount; i++) {
+        PvkCommandBuffer cmd = cmds[i];
         Push push = { .material = { 0.9f, 0.5f, 0.3f, 1.0f } };
-
-        matrix_unit(push.model);
-        matrix_rotate(push.model, push.model, spin);   /* spin about y, tilted towards the camera */
-
-        /* The light circles the sphere once every 600 frames, a little above it. */
-        orbit = (float)frame * 2.0f * 3.14159265f / 600.0f;
-        light->direction[0] = cosf(orbit) * 0.8f;
-        light->direction[1] = 0.6f;
-        light->direction[2] = sinf(orbit) * 0.8f;
-
-        /* The command buffer is re-recorded below, so the previous frame must be done with it. */
-        CHECK(pvkWaitForFences(device, 1, &fence));
-        CHECK(pvkResetFences(device, 1, &fence));
-        /* imageAvailable is signaled when the image leaves the screen; the draw waits for it. */
-        CHECK(pvkAcquireNextImage(device, swapchain, UINT64_MAX, imageAvailable, NULL, &imageIndex));
-
-        CHECK(pvkResetCommandPool(device, commandPool, 0));
-        CHECK(pvkBeginCommandBuffer(cmd, &beginInfo));
-        if (frame == 0) {
-            /* Acquire: the graphics family takes the ramp over before the first draw samples it.
-             * On the PS2 this barrier records a VIF FLUSHA and a GS TEXFLUSH. */
-            PvkImageMemoryBarrier acquire = {
-                .srcAccessMask       = 0,
-                .dstAccessMask       = PVK_ACCESS_SHADER_READ_BIT,
-                .oldLayout           = PVK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                .newLayout           = PVK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                .srcQueueFamilyIndex = transferFamily,
-                .dstQueueFamilyIndex = graphicsFamily,
-                .image               = ramp,
-                .subresourceRange    = { .aspectMask = PVK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1 },
-            };
-            pvkCmdPipelineBarrier(cmd, PVK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, PVK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0,
-                                  0, NULL, 0, NULL, 1, &acquire);
-        }
         PvkRenderingInfo rendering = {
             .renderArea = { 0, 0, WIDTH, HEIGHT },
             .colorAttachment = {
-                .imageView  = views[imageIndex],
+                .imageView  = views[i],
                 .loadOp     = PVK_ATTACHMENT_LOAD_OP_CLEAR,
                 .storeOp    = PVK_ATTACHMENT_STORE_OP_STORE,
                 .clearValue = { .color = { { 0.05f, 0.05f, 0.1f, 1.0f } } },
@@ -527,6 +543,8 @@ int main(void)
                 .clearValue = { .depthStencil = { .depth = 1.0f } },
             },
         };
+
+        CHECK(pvkBeginCommandBuffer(cmd, &beginInfo));
         pvkCmdBeginRendering(cmd, &rendering);
         pvkCmdBindPipeline(cmd, PVK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
         pvkCmdBindDescriptorSets(cmd, PVK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &descriptorSet, 0, NULL);
@@ -536,6 +554,28 @@ int main(void)
         pvkCmdDrawIndexed(cmd, INDEX_COUNT, 1, 0, 0, 0);
         pvkCmdEndRendering(cmd);
         CHECK(pvkEndCommandBuffer(cmd));
+    }
+
+    for (unsigned frame = 0;; frame++) {
+        uint32_t imageIndex;
+        VECTOR spin = { 0.4f, (float)frame * 0.01f, 0.0f, 0.0f };
+        float orbit;
+        MATRIX model;
+
+        matrix_unit(model);
+        matrix_rotate(model, model, spin);   /* spin about y, tilted towards the camera */
+
+        /* The draw reads the uniform buffers when it runs, so the previous frame must be done with them. */
+        CHECK(pvkWaitForFences(device, 1, &fence));
+        CHECK(pvkResetFences(device, 1, &fence));
+        memcpy(object->model, model, sizeof(model));
+        /* The light circles the sphere once every 600 frames, a little above it. */
+        orbit = (float)frame * 2.0f * 3.14159265f / 600.0f;
+        light->direction[0] = cosf(orbit) * 0.8f;
+        light->direction[1] = 0.6f;
+        light->direction[2] = sinf(orbit) * 0.8f;
+        /* imageAvailable is signaled when the image leaves the screen; the draw waits for it. */
+        CHECK(pvkAcquireNextImage(device, swapchain, UINT64_MAX, imageAvailable, NULL, &imageIndex));
 
         /* The draw waits for the image (and, the first time, for the ramp upload) and signals renderDone;
          * the present waits for renderDone. The chain waits whole, so each stage only documents what its
@@ -543,9 +583,11 @@ int main(void)
         PvkSemaphore waits[2] = { imageAvailable, rampUploaded };
         PvkPipelineStageFlags waitStages[2] = { PVK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                                                PVK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT };
+        /* The first frame runs the acquire barrier in front of the draw. */
+        PvkCommandBuffer run[2] = { acquireCmd, cmds[imageIndex] };
         PvkSubmitInfo submit = {
             .waitSemaphoreCount   = frame == 0 ? 2 : 1, .waitSemaphores = waits, .waitDstStageMask = waitStages,
-            .commandBufferCount   = 1, .commandBuffers   = &cmd,
+            .commandBufferCount   = frame == 0 ? 2 : 1, .commandBuffers = frame == 0 ? run : run + 1,
             .signalSemaphoreCount = 1, .signalSemaphores = &renderDone,
         };
         CHECK(pvkQueueSubmit(queue, 1, &submit, fence));

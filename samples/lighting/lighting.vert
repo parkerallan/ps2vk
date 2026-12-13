@@ -15,10 +15,14 @@ layout(set = 0, binding = 1) uniform Light {
     vec4 color;      // w = 1
 } light;
 
-// Per draw: the model rotation (a pure rotation, so it turns normals too)
-// and the material color.
-layout(push_constant) uniform Push {
+// Rewritten every frame as the sphere turns: the model rotation (a pure
+// rotation, so it turns normals too). Set 0, binding 3.
+layout(set = 0, binding = 3) uniform Object {
     mat4 model;
+} obj;
+
+// Per draw, set when the draw is recorded: the material color.
+layout(push_constant) uniform Push {
     vec4 material;
 } pc;
 
@@ -36,9 +40,9 @@ layout(location = 1) out vec2 vRamp;
 // bilinear filtering never wraps around.
 void main()
 {
-    // Both pc.model products first: VU1 frees its four columns before loading cam.viewProj.
-    vec4 world = pc.model * inPos;
-    float d = LIGHTING ? dot((pc.model * inNormal).xyz, light.direction.xyz) : 1.0;
+    // Both obj.model products first: VU1 frees its four columns before loading cam.viewProj.
+    vec4 world = obj.model * inPos;
+    float d = LIGHTING ? dot((obj.model * inNormal).xyz, light.direction.xyz) : 1.0;
     gl_Position = cam.viewProj * world;
     vColor = pc.material * light.color;
     vRamp = vec2(d * 0.49609375 + 0.5, 0.0);

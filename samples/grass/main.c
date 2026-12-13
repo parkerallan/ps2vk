@@ -2,7 +2,9 @@
  * ps2vk grass sample: a field of grass waving in the wind. The application
  * keeps one vec4 per blade in a storage buffer and draws no vertices of its
  * own for the grass: a mesh shader on VU1 turns each vec4 into a bent, tapered
- * blade of 7 vertices and 5 triangles, with the wind as a push constant.
+ * blade of 7 vertices and 5 triangles, with the wind in a uniform buffer
+ * written every frame. The draws are recorded once per swapchain image and
+ * the recording is submitted every frame.
  * VU1 data memory holds 768 blades next to the shader's outputs, so the field
  * is drawn in 5 mesh draws, each with a descriptor set over its part of the
  * buffer. The sky and the ground behind the grass are a vertex pipeline.
@@ -60,10 +62,11 @@ static float random01(void)
 #define NEAREST    2.0f  /* distance from the camera to the first blades and to the last */
 #define FARTHEST   45.0f
 
-typedef struct Push {
+/* The mesh shader's uniform block. */
+typedef struct Scene {
     MATRIX viewProj;
     float wind[4]; /* time, gust strength, direction x, direction z */
-} Push;
+} Scene;
 
 typedef struct Vertex {
     float pos[4];
@@ -100,20 +103,20 @@ int main(void)
     PvkImage images[2], depth;
     PvkImageView views[2], depthView;
     uint32_t imageCount = 2;
-    PvkBuffer bladeBuffer, backdropBuffer;
-    PvkDeviceMemory bladeMemory, backdropMemory, depthMemory;
+    PvkBuffer bladeBuffer, backdropBuffer, sceneBuffer;
+    PvkDeviceMemory bladeMemory, backdropMemory, depthMemory, sceneMemory;
     PvkShaderModule grassMs, colorFs, backdropVs;
-    PvkDescriptorSetLayout setLayout;
+    PvkDescriptorSetLayout setLayout, sceneLayout;
     PvkDescriptorPool descriptorPool;
-    PvkDescriptorSet sets[DRAWS];
+    PvkDescriptorSet sets[DRAWS], sceneSet;
     PvkPipelineLayout grassLayout, backdropLayout;
     PvkPipeline grassPipeline, backdropPipeline;
     PvkCommandPool commandPool;
-    PvkCommandBuffer cmd;
+    PvkCommandBuffer cmds[2];
     PvkFence fence;
     PvkSemaphore imageAvailable, renderDone;
-    Push push;
-    MATRIX proj, view;
+    Scene *scene;
+    MATRIX proj, view, viewProj;
     VECTOR tilt = { PITCH, 0.0f, 0.0f, 0.0f };
     VECTOR move = { 0.0f, -EYE_HEIGHT, -EYE_Z, 1.0f };
     float *blades;
@@ -176,7 +179,7 @@ int main(void)
     matrix_unit(view);
     matrix_translate(view, view, move);
     matrix_rotate(view, view, tilt);
-    matrix_multiply(push.viewProj, view, proj);
+    matrix_multiply(viewProj, view, proj);
     float horizon = -tanf(PITCH) / tanf(FOV_Y * 0.5f);
 
     /* The field: one vec4 per blade, the only grass data the application ever writes. Blades
@@ -234,8 +237,11 @@ int main(void)
     };
     PvkDescriptorSetLayoutCreateInfo setLayoutInfo = { .bindingCount = 1, .bindings = &binding };
     CHECK(pvkCreateDescriptorSetLayout(device, &setLayoutInfo, &setLayout));
-    PvkDescriptorPoolSize poolSize = { .type = PVK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = DRAWS };
-    PvkDescriptorPoolCreateInfo poolInfo = { .maxSets = DRAWS, .poolSizeCount = 1, .poolSizes = &poolSize };
+    PvkDescriptorPoolSize poolSizes[] = {
+        { .type = PVK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = DRAWS },
+        { .type = PVK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 1 },
+    };
+    PvkDescriptorPoolCreateInfo poolInfo = { .maxSets = DRAWS + 1, .poolSizeCount = 2, .poolSizes = poolSizes };
     CHECK(pvkCreateDescriptorPool(device, &poolInfo, &descriptorPool));
     for (int d = 0; d < DRAWS; d++) {
         PvkDescriptorSetAllocateInfo setInfo = {
@@ -251,12 +257,41 @@ int main(void)
         pvkUpdateDescriptorSets(device, 1, &write);
     }
 
-    /* The mesh shader's push constant block: the camera matrix and the wind. */
-    PvkPushConstantRange pushRange = { .stageFlags = PVK_SHADER_STAGE_MESH_BIT_EXT, .offset = 0, .size = sizeof(Push) };
-    PvkPipelineLayoutCreateInfo grassLayoutInfo = {
-        .setLayoutCount = 1, .setLayouts = &setLayout,
-        .pushConstantRangeCount = 1, .pushConstantRanges = &pushRange,
+    /* Set 1, binding 0: the mesh shader's uniform block, the camera matrix and the wind. The buffer
+     * stays mapped: the matrix is written once, the wind every frame. */
+    PvkBufferCreateInfo sceneInfo = { .size = sizeof(Scene) };
+    CHECK(pvkCreateBuffer(device, &sceneInfo, &sceneBuffer));
+    PvkMemoryRequirements sceneReq;
+    pvkGetBufferMemoryRequirements(device, sceneBuffer, &sceneReq);
+    uint32_t sceneMemoryType;
+    CHECK(pvklFindMemoryType(physicalDevice, sceneReq.memoryTypeBits, PVK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                             &sceneMemoryType));
+    PvkMemoryAllocateInfo sceneMemoryInfo = { .allocationSize = sceneReq.size, .memoryTypeIndex = sceneMemoryType };
+    CHECK(pvkAllocateMemory(device, &sceneMemoryInfo, &sceneMemory));
+    CHECK(pvkBindBufferMemory(device, sceneBuffer, sceneMemory, 0));
+    CHECK(pvkMapMemory(device, sceneMemory, 0, sizeof(Scene), &mapped));
+    scene = mapped;
+    memset(scene, 0, sizeof(*scene));
+    memcpy(scene->viewProj, viewProj, sizeof(viewProj));
+    PvkDescriptorSetLayoutBinding sceneBinding = {
+        .binding = 0, .descriptorType = PVK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 1,
+        .stageFlags = PVK_SHADER_STAGE_MESH_BIT_EXT,
     };
+    PvkDescriptorSetLayoutCreateInfo sceneLayoutInfo = { .bindingCount = 1, .bindings = &sceneBinding };
+    CHECK(pvkCreateDescriptorSetLayout(device, &sceneLayoutInfo, &sceneLayout));
+    PvkDescriptorSetAllocateInfo sceneSetInfo = {
+        .descriptorPool = descriptorPool, .descriptorSetCount = 1, .setLayouts = &sceneLayout,
+    };
+    CHECK(pvkAllocateDescriptorSets(device, &sceneSetInfo, &sceneSet));
+    PvkDescriptorBufferInfo sceneDescriptor = { .buffer = sceneBuffer, .offset = 0, .range = PVK_WHOLE_SIZE };
+    PvkWriteDescriptorSet sceneWrite = {
+        .dstSet = sceneSet, .dstBinding = 0, .descriptorType = PVK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        .bufferInfo = &sceneDescriptor,
+    };
+    pvkUpdateDescriptorSets(device, 1, &sceneWrite);
+
+    PvkDescriptorSetLayout grassSetLayouts[2] = { setLayout, sceneLayout };
+    PvkPipelineLayoutCreateInfo grassLayoutInfo = { .setLayoutCount = 2, .setLayouts = grassSetLayouts };
     CHECK(pvkCreatePipelineLayout(device, &grassLayoutInfo, &grassLayout));
     PvkPipelineLayoutCreateInfo backdropLayoutInfo = { .setLayoutCount = 0 };
     CHECK(pvkCreatePipelineLayout(device, &backdropLayoutInfo, &backdropLayout));
@@ -315,9 +350,9 @@ int main(void)
     PvkCommandPoolCreateInfo commandPoolInfo = { .flags = 0 };
     CHECK(pvkCreateCommandPool(device, &commandPoolInfo, &commandPool));
     PvkCommandBufferAllocateInfo cmdInfo = {
-        .commandPool = commandPool, .level = PVK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1,
+        .commandPool = commandPool, .level = PVK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 2,
     };
-    CHECK(pvkAllocateCommandBuffers(device, &cmdInfo, &cmd));
+    CHECK(pvkAllocateCommandBuffers(device, &cmdInfo, cmds));
     CHECK(pvkCreateFence(device, NULL, &fence));
     CHECK(pvkCreateSemaphore(device, NULL, &imageAvailable));
     CHECK(pvkCreateSemaphore(device, NULL, &renderDone));
@@ -325,26 +360,13 @@ int main(void)
 
     printf("grass: running, %d blades in %d mesh draws\n", BLADES, DRAWS);
 
-    for (unsigned frame = 0;; frame++) {
-        uint32_t imageIndex;
-
-        /* The wind blows across the field and a little away from the camera. */
-        push.wind[0] = (float)frame * 0.07f;
-        push.wind[1] = 0.45f;
-        push.wind[2] = 0.9f;
-        push.wind[3] = -0.35f;
-
-        /* The command buffer is re-recorded below, so the previous frame must be done with it. */
-        CHECK(pvkWaitForFences(device, 1, &fence));
-        CHECK(pvkResetFences(device, 1, &fence));
-        CHECK(pvkAcquireNextImage(device, swapchain, UINT64_MAX, imageAvailable, NULL, &imageIndex));
-
-        CHECK(pvkResetCommandPool(device, commandPool, 0));
-        CHECK(pvkBeginCommandBuffer(cmd, &beginInfo));
+    /* Recorded once: one command buffer per swapchain image, submitted every frame the image is acquired. */
+    for (uint32_t i = 0; i < imageCount; i++) {
+        PvkCommandBuffer cmd = cmds[i];
         PvkRenderingInfo rendering = {
             .renderArea = { 0, 0, WIDTH, HEIGHT },
             .colorAttachment = {
-                .imageView  = views[imageIndex],
+                .imageView  = views[i],
                 .loadOp     = PVK_ATTACHMENT_LOAD_OP_CLEAR,
                 .storeOp    = PVK_ATTACHMENT_STORE_OP_STORE,
                 .clearValue = { .color = { { 0.0f, 0.0f, 0.0f, 1.0f } } },
@@ -356,6 +378,8 @@ int main(void)
                 .clearValue = { .depthStencil = { .depth = 1.0f } },
             },
         };
+
+        CHECK(pvkBeginCommandBuffer(cmd, &beginInfo));
         pvkCmdBeginRendering(cmd, &rendering);
 
         pvkCmdBindPipeline(cmd, PVK_PIPELINE_BIND_POINT_GRAPHICS, backdropPipeline);
@@ -365,7 +389,7 @@ int main(void)
         /* The grass: no vertex buffer and no vertex count. Each draw runs one mesh work group
          * per blade of the set bound for it, and the work group's number picks the blade. */
         pvkCmdBindPipeline(cmd, PVK_PIPELINE_BIND_POINT_GRAPHICS, grassPipeline);
-        pvkCmdPushConstants(cmd, grassLayout, PVK_SHADER_STAGE_MESH_BIT_EXT, 0, sizeof(push), &push);
+        pvkCmdBindDescriptorSets(cmd, PVK_PIPELINE_BIND_POINT_GRAPHICS, grassLayout, 1, 1, &sceneSet, 0, NULL);
         for (int d = 0; d < DRAWS; d++) {
             pvkCmdBindDescriptorSets(cmd, PVK_PIPELINE_BIND_POINT_GRAPHICS, grassLayout, 0, 1, &sets[d], 0, NULL);
             pvkCmdDrawMeshTasksEXT(cmd, BLADES_PER_DRAW, 1, 1);
@@ -373,12 +397,26 @@ int main(void)
 
         pvkCmdEndRendering(cmd);
         CHECK(pvkEndCommandBuffer(cmd));
+    }
+
+    for (unsigned frame = 0;; frame++) {
+        uint32_t imageIndex;
+
+        /* The draws read the uniform buffer when they run, so the previous frame must be done with it. */
+        CHECK(pvkWaitForFences(device, 1, &fence));
+        CHECK(pvkResetFences(device, 1, &fence));
+        /* The wind blows across the field and a little away from the camera. */
+        scene->wind[0] = (float)frame * 0.07f;
+        scene->wind[1] = 0.45f;
+        scene->wind[2] = 0.9f;
+        scene->wind[3] = -0.35f;
+        CHECK(pvkAcquireNextImage(device, swapchain, UINT64_MAX, imageAvailable, NULL, &imageIndex));
 
         /* The draw waits for the image and signals renderDone; the present waits for renderDone. */
         PvkPipelineStageFlags waitStage = PVK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
         PvkSubmitInfo submit = {
             .waitSemaphoreCount   = 1, .waitSemaphores   = &imageAvailable, .waitDstStageMask = &waitStage,
-            .commandBufferCount   = 1, .commandBuffers   = &cmd,
+            .commandBufferCount   = 1, .commandBuffers   = &cmds[imageIndex],
             .signalSemaphoreCount = 1, .signalSemaphores = &renderDone,
         };
         CHECK(pvkQueueSubmit(queue, 1, &submit, fence));

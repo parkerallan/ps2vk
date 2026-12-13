@@ -466,3 +466,332 @@ PvkResult pvklGenerateMipmaps(PvklImage *image, uint32_t mipLevels, PvkBufferIma
     image->texelSize = total;
     return PVK_SUCCESS;
 }
+
+/* Whether count elements of size bytes at offset lie in the part of a model file kept in EE RAM. */
+static int in_head(const PvklModelHeader *h, uint32_t offset, uint32_t count, uint32_t size)
+{
+    return offset <= h->headSize && (uint64_t)count * size <= h->headSize - offset;
+}
+
+/* Why a model file's first part cannot be used, or NULL. */
+static const char *check_model(const PvklModelHeader *h)
+{
+    const uint8_t *base = (const uint8_t *)h;
+    const PvklMesh *meshes = (const PvklMesh *)(base + h->meshOffset);
+    const PvklMaterial *materials = (const PvklMaterial *)(base + h->materialOffset);
+    const PvklModelTexture *textures = (const PvklModelTexture *)(base + h->textureOffset);
+    const PvklNode *nodes = (const PvklNode *)(base + h->nodeOffset);
+    const PvklSkin *skins = (const PvklSkin *)(base + h->skinOffset);
+    const PvklClip *clips = (const PvklClip *)(base + h->clipOffset);
+    uint32_t i, k;
+
+    if (!in_head(h, h->meshOffset, h->meshCount, sizeof(PvklMesh)) ||
+        !in_head(h, h->materialOffset, h->materialCount, sizeof(PvklMaterial)) ||
+        !in_head(h, h->textureOffset, h->textureCount, sizeof(PvklModelTexture)) ||
+        !in_head(h, h->nodeOffset, h->nodeCount, sizeof(PvklNode)) ||
+        !in_head(h, h->skinOffset, h->skinCount, sizeof(PvklSkin)) ||
+        !in_head(h, h->clipOffset, h->clipCount, sizeof(PvklClip)))
+        return "an array";
+    if (h->vertexOffset > h->fileSize || h->vertexSize > h->fileSize - h->vertexOffset ||
+        h->indexOffset > h->fileSize || h->indexSize > h->fileSize - h->indexOffset || !h->vertexSize)
+        return "the vertices or indices";
+    for (i = 0; i < h->meshCount; i++) {
+        const PvklMesh *m = &meshes[i];
+
+        if (m->attributeCount > PVKL_MAX_MESH_ATTRIBUTES || m->node >= h->nodeCount ||
+            (m->material != PVKL_NONE && m->material >= h->materialCount) ||
+            (m->skin != PVKL_NONE && m->skin >= h->skinCount) ||
+            m->firstIndex > h->indexSize / 2 || m->indexCount > h->indexSize / 2 - m->firstIndex)
+            return "a mesh";
+        for (k = 0; k < m->attributeCount; k++)
+            if (m->vertexOffsets[k] > h->vertexSize ||
+                (uint64_t)m->vertexCount * m->bindings[k].stride > h->vertexSize - m->vertexOffsets[k])
+                return "a mesh's vertices";
+    }
+    for (i = 0; i < h->materialCount; i++) {
+        const PvklMaterial *m = &materials[i];
+        const uint32_t used[5] = { m->baseColorTexture, m->metallicRoughnessTexture, m->normalTexture, m->occlusionTexture,
+                                   m->emissiveTexture };
+
+        for (k = 0; k < 5; k++)
+            if (used[k] != PVKL_NONE && used[k] >= h->textureCount)
+                return "a material";
+        if ((uint32_t)m->alphaMode > PVKL_ALPHA_MODE_BLEND)
+            return "a material";
+    }
+    for (i = 0; i < h->textureCount; i++)
+        if (textures[i].texelOffset > h->fileSize || textures[i].texelSize > h->fileSize - textures[i].texelOffset ||
+            textures[i].colorTableOffset > h->fileSize || textures[i].colorTableSize > h->fileSize - textures[i].colorTableOffset ||
+            !textures[i].texelSize || (textures[i].colorTableEntries && !textures[i].colorTableSize))
+            return "a texture";
+    for (i = 0; i < h->nodeCount; i++)
+        if (nodes[i].parent != PVKL_NONE && nodes[i].parent >= i)
+            return "a node";
+    for (i = 0; i < h->skinCount; i++)
+        if (!in_head(h, skins[i].jointsOffset, skins[i].jointCount, 4) || !in_head(h, skins[i].inverseBindOffset, skins[i].jointCount, 64))
+            return "a skin";
+    for (i = 0; i < h->clipCount; i++) {
+        const PvklChannel *channels = (const PvklChannel *)(base + clips[i].channelsOffset);
+
+        if (!in_head(h, clips[i].channelsOffset, clips[i].channelCount, sizeof(PvklChannel)))
+            return "a clip";
+        for (k = 0; k < clips[i].channelCount; k++)
+            if (channels[k].node >= h->nodeCount || !in_head(h, channels[k].timesOffset, channels[k].keyCount, 4) ||
+                !in_head(h, channels[k].valuesOffset, channels[k].keyCount, channels[k].path == PVKL_CHANNEL_PATH_ROTATION ? 16 : 12))
+                return "a clip's channel";
+    }
+    return NULL;
+}
+
+/* A buffer in EE RAM filled with size bytes of the file from offset on. */
+static PvkResult model_buffer(PvkPhysicalDevice physicalDevice, PvkDevice device, FILE *f, uint32_t offset, uint32_t size,
+                              PvkBuffer *buffer, PvkDeviceMemory *memory)
+{
+    PvkBufferCreateInfo info = { .size = size };
+    PvkMemoryAllocateInfo allocInfo = { 0 };
+    PvkMemoryRequirements req;
+    PvkResult res;
+    void *mapped;
+    size_t got;
+
+    if ((res = pvkCreateBuffer(device, &info, buffer)) != PVK_SUCCESS)
+        return res;
+    pvkGetBufferMemoryRequirements(device, *buffer, &req);
+    if ((res = pvklFindMemoryType(physicalDevice, req.memoryTypeBits, PVK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                                  &allocInfo.memoryTypeIndex)) != PVK_SUCCESS)
+        return res;
+    allocInfo.allocationSize = req.size;
+    if ((res = pvkAllocateMemory(device, &allocInfo, memory)) != PVK_SUCCESS ||
+        (res = pvkBindBufferMemory(device, *buffer, *memory, 0)) != PVK_SUCCESS ||
+        (res = pvkMapMemory(device, *memory, 0, size, &mapped)) != PVK_SUCCESS)
+        return res;
+    got = fseek(f, (long)offset, SEEK_SET) ? 0 : fread(mapped, 1, size, f);
+    pvkUnmapMemory(device, *memory);
+    return got == size ? PVK_SUCCESS : PVK_ERROR_INITIALIZATION_FAILED;
+}
+
+/* An image in GS VRAM. */
+static PvkResult model_image(PvkPhysicalDevice physicalDevice, PvkDevice device, uint32_t width, uint32_t height, PvkFormat format,
+                             PvkImage *image, PvkDeviceMemory *memory)
+{
+    PvkImageCreateInfo info = { .width = width, .height = height, .format = format };
+    PvkMemoryAllocateInfo allocInfo = { 0 };
+    PvkMemoryRequirements req;
+    PvkResult res;
+
+    if ((res = pvkCreateImage(device, &info, image)) != PVK_SUCCESS)
+        return res;
+    pvkGetImageMemoryRequirements(device, *image, &req);
+    if ((res = pvklFindMemoryType(physicalDevice, req.memoryTypeBits, PVK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                  &allocInfo.memoryTypeIndex)) != PVK_SUCCESS)
+        return res;
+    allocInfo.allocationSize = req.size;
+    if ((res = pvkAllocateMemory(device, &allocInfo, memory)) != PVK_SUCCESS)
+        return res;
+    return pvkBindImageMemory(device, *image, *memory, 0);
+}
+
+PvkResult pvklLoadModel(PvkPhysicalDevice physicalDevice, PvkDevice device, const char *path, PvklModel *model)
+{
+    PvklModelHeader header;
+    const PvklModelTexture *records;
+    const char *wrong;
+    uint8_t *head;
+    PvkResult res;
+    uint32_t i;
+    FILE *f;
+
+    if (!physicalDevice || !device || !path || !model) {
+        pvk_error("pvklLoadModel: physicalDevice, device, path and model must not be NULL\n");
+        return PVK_ERROR_VALIDATION_FAILED;
+    }
+    memset(model, 0, sizeof(*model));
+    f = fopen(path, "rb");
+    if (!f) {
+        pvk_error("pvklLoadModel: cannot open %s\n", path);
+        return PVK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (fread(&header, 1, sizeof(header), f) != sizeof(header) || header.magic != PVKL_MODEL_MAGIC ||
+        header.version != PVKL_MODEL_VERSION || header.headSize < sizeof(header) || header.headSize > header.fileSize) {
+        pvk_error("pvklLoadModel: %s is not a model file of version %u\n", path, (unsigned)PVKL_MODEL_VERSION);
+        fclose(f);
+        return PVK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    head = malloc(header.headSize);
+    if (!head) {
+        pvk_error("pvklLoadModel: out of memory for %s (%u bytes)\n", path, (unsigned)header.headSize);
+        fclose(f);
+        return PVK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    model->device = device;
+    model->file   = (const PvklModelHeader *)head;
+    memcpy(head, &header, sizeof(header));
+    if (fread(head + sizeof(header), 1, header.headSize - sizeof(header), f) != header.headSize - sizeof(header)) {
+        pvk_error("pvklLoadModel: cannot read %s\n", path);
+        res = PVK_ERROR_INITIALIZATION_FAILED;
+        goto fail;
+    }
+    if ((wrong = check_model(model->file)) != NULL) {
+        pvk_error("pvklLoadModel: %s: an offset or index of %s points outside the file\n", path, wrong);
+        res = PVK_ERROR_FORMAT_NOT_SUPPORTED;
+        goto fail;
+    }
+    model->meshCount     = header.meshCount;
+    model->meshes        = (const PvklMesh *)(head + header.meshOffset);
+    model->materialCount = header.materialCount;
+    model->materials     = (const PvklMaterial *)(head + header.materialOffset);
+    model->nodeCount     = header.nodeCount;
+    model->nodes         = (const PvklNode *)(head + header.nodeOffset);
+    model->skinCount     = header.skinCount;
+    model->skins         = (const PvklSkin *)(head + header.skinOffset);
+    model->clipCount     = header.clipCount;
+    model->clips         = (const PvklClip *)(head + header.clipOffset);
+    records              = (const PvklModelTexture *)(head + header.textureOffset);
+    if (header.textureCount) {
+        model->textures = calloc(header.textureCount, sizeof(PvklTexture));
+        if (!model->textures) {
+            pvk_error("pvklLoadModel: out of memory for %s\n", path);
+            res = PVK_ERROR_OUT_OF_HOST_MEMORY;
+            goto fail;
+        }
+        model->textureCount = header.textureCount;
+    }
+
+    /* The vertices, indices and texels go from the file straight into their buffers. */
+    if ((res = model_buffer(physicalDevice, device, f, header.vertexOffset, header.vertexSize, &model->vertexBuffer,
+                            &model->vertexMemory)) != PVK_SUCCESS)
+        goto failed_part;
+    if (header.indexSize && (res = model_buffer(physicalDevice, device, f, header.indexOffset, header.indexSize,
+                                                &model->indexBuffer, &model->indexMemory)) != PVK_SUCCESS)
+        goto failed_part;
+    for (i = 0; i < header.textureCount; i++) {
+        const PvklModelTexture *r = &records[i];
+        PvklTexture *t = &model->textures[i];
+        PvkImageViewCreateInfo viewInfo = { .levelCount = 1 };
+
+        t->width             = r->width;
+        t->height            = r->height;
+        t->sourceWidth       = r->sourceWidth;
+        t->sourceHeight      = r->sourceHeight;
+        t->format            = r->format;
+        t->colorTableFormat  = r->colorTableFormat;
+        t->colorTableEntries = r->colorTableEntries;
+        if ((res = model_image(physicalDevice, device, r->width, r->height, r->format, &t->image, &t->memory)) != PVK_SUCCESS ||
+            (res = model_buffer(physicalDevice, device, f, r->texelOffset, r->texelSize, &t->staging, &t->stagingMemory)) != PVK_SUCCESS)
+            goto failed_part;
+        if (r->colorTableEntries &&
+            ((res = model_image(physicalDevice, device, r->colorTableEntries, 1, r->colorTableFormat, &t->colorTable,
+                                &t->colorTableMemory)) != PVK_SUCCESS ||
+             (res = model_buffer(physicalDevice, device, f, r->colorTableOffset, r->colorTableSize, &t->colorTableStaging,
+                                 &t->colorTableStagingMemory)) != PVK_SUCCESS))
+            goto failed_part;
+        viewInfo.image = t->image;
+        if ((res = pvkCreateImageView(device, &viewInfo, &t->view)) != PVK_SUCCESS)
+            goto failed_part;
+    }
+    fclose(f);
+    return PVK_SUCCESS;
+
+failed_part:
+    pvk_error("pvklLoadModel: cannot read or create a buffer or texture of %s (%d)\n", path, (int)res);
+fail:
+    fclose(f);
+    pvklFreeModel(model);
+    return res;
+}
+
+PvkResult pvklUploadModelTextures(PvklModel *model, PvkCommandBuffer cmd)
+{
+    const PvkImageSubresourceRange whole = { .aspectMask = PVK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1 };
+    uint32_t i, k;
+
+    if (!model || !cmd) {
+        pvk_error("pvklUploadModelTextures: model and cmd must not be NULL\n");
+        return PVK_ERROR_VALIDATION_FAILED;
+    }
+    for (i = 0; i < model->textureCount; i++)
+        if (!model->textures[i].staging) {
+            pvk_error("pvklUploadModelTextures: the model's staging buffers are freed\n");
+            return PVK_ERROR_VALIDATION_FAILED;
+        }
+    for (i = 0; i < model->textureCount; i++) {
+        const PvklTexture *t = &model->textures[i];
+        uint32_t images = t->colorTable ? 2 : 1;
+        PvkImageMemoryBarrier barriers[2];
+        PvkBufferImageCopy copy = {
+            .imageSubresource = { .aspectMask = PVK_IMAGE_ASPECT_COLOR_BIT, .mipLevel = 0, .layerCount = 1 },
+            .imageExtent      = { t->width, t->height, 1 },
+        };
+
+        for (k = 0; k < images; k++) {
+            memset(&barriers[k], 0, sizeof(barriers[k]));
+            barriers[k].dstAccessMask       = PVK_ACCESS_TRANSFER_WRITE_BIT;
+            barriers[k].oldLayout           = PVK_IMAGE_LAYOUT_UNDEFINED;
+            barriers[k].newLayout           = PVK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            barriers[k].srcQueueFamilyIndex = PVK_QUEUE_FAMILY_IGNORED;
+            barriers[k].dstQueueFamilyIndex = PVK_QUEUE_FAMILY_IGNORED;
+            barriers[k].image               = k ? t->colorTable : t->image;
+            barriers[k].subresourceRange    = whole;
+        }
+        pvkCmdPipelineBarrier(cmd, PVK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, PVK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL,
+                              images, barriers);
+        pvkCmdCopyBufferToImage(cmd, t->staging, t->image, PVK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        if (t->colorTable) {
+            copy.imageExtent.width  = t->colorTableEntries;
+            copy.imageExtent.height = 1;
+            pvkCmdCopyBufferToImage(cmd, t->colorTableStaging, t->colorTable, PVK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        }
+        for (k = 0; k < images; k++) {
+            barriers[k].srcAccessMask = PVK_ACCESS_TRANSFER_WRITE_BIT;
+            barriers[k].dstAccessMask = PVK_ACCESS_SHADER_READ_BIT;
+            barriers[k].oldLayout     = PVK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            barriers[k].newLayout     = PVK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        }
+        pvkCmdPipelineBarrier(cmd, PVK_PIPELINE_STAGE_TRANSFER_BIT, PVK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL,
+                              images, barriers);
+    }
+    return PVK_SUCCESS;
+}
+
+void pvklFreeModelStaging(PvklModel *model)
+{
+    uint32_t i;
+
+    if (!model)
+        return;
+    for (i = 0; i < model->textureCount; i++) {
+        PvklTexture *t = &model->textures[i];
+
+        pvkDestroyBuffer(model->device, t->staging);
+        pvkFreeMemory(model->device, t->stagingMemory);
+        pvkDestroyBuffer(model->device, t->colorTableStaging);
+        pvkFreeMemory(model->device, t->colorTableStagingMemory);
+        t->staging = t->colorTableStaging = NULL;
+        t->stagingMemory = t->colorTableStagingMemory = NULL;
+    }
+}
+
+void pvklFreeModel(PvklModel *model)
+{
+    uint32_t i;
+
+    if (!model || !model->device)
+        return;
+    pvklFreeModelStaging(model);
+    for (i = 0; i < model->textureCount; i++) {
+        PvklTexture *t = &model->textures[i];
+
+        pvkDestroyImageView(model->device, t->view);
+        pvkDestroyImage(model->device, t->image);
+        pvkFreeMemory(model->device, t->memory);
+        pvkDestroyImage(model->device, t->colorTable);
+        pvkFreeMemory(model->device, t->colorTableMemory);
+    }
+    free(model->textures);
+    pvkDestroyBuffer(model->device, model->vertexBuffer);
+    pvkFreeMemory(model->device, model->vertexMemory);
+    pvkDestroyBuffer(model->device, model->indexBuffer);
+    pvkFreeMemory(model->device, model->indexMemory);
+    free((void *)model->file);
+    memset(model, 0, sizeof(*model));
+}

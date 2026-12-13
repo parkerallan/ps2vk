@@ -16,6 +16,8 @@ build/
 /tools/shaderc/shaderc.exe
 /tools/fontc/fontc
 /tools/fontc/fontc.exe
+/tools/meshc/meshc
+/tools/meshc/meshc.exe
 
 *.ps2
 *.mcd

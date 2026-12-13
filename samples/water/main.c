@@ -6,8 +6,10 @@
  * pipeline then draws the grid as a depth-tested triangle mesh whose vertices
  * read those values straight from a storage buffer and reflect the sky and the
  * moon, bent by the slope. The heights live in two buffers that swap roles each
- * frame through two sets of descriptor sets. Raindrops land at random places
- * as a push constant the compute shader adds to the surface.
+ * frame through two sets of descriptor sets. Raindrops land at random places:
+ * each frame's drop is written into a uniform buffer and the compute shader
+ * adds it to the surface. The frame's commands are recorded once for each
+ * pair of height buffers and swapchain image, and submitted every frame.
  */
 #include <math.h>
 #include <stdio.h>
@@ -98,9 +100,9 @@ static void build_sky(uint32_t *texels)
         }
 }
 
-/* The push constants: the compute shader's drop, then the vertex shader's matrix. */
+/* The push constants: the compute shader's band, then the vertex shader's matrix. */
 typedef struct {
-    float drop[4]; /* x, y: the cell; z: strength, 0 for no drop; w: 1 / radius^2 */
+    float band[4]; /* x: the band's first row */
     MATRIX mvp;
 } Push;
 
@@ -116,7 +118,8 @@ int main(void)
     PvkImageView views[2], depthView, skyView;
     PvkDeviceMemory depthMemory, skyMemory;
     PvkSampler skySampler;
-    PvkBuffer heights[2], surface, grid, indexBuffer, skyTexels, moonGrid, moonSurface;
+    PvkBuffer heights[2], surface, grid, indexBuffer, skyTexels, moonGrid, moonSurface, dropBuffer;
+    float *drop; /* x, y: the cell; z: strength, 0 for no drop; w: 1 / radius^2 */
     uint32_t *skyData;
     float *mapped[2], *surfaceData, *gridData, *moonGridData, *moonSurfaceData;
     MATRIX moonModel, moonMvp;
@@ -129,7 +132,7 @@ int main(void)
     PvkDescriptorPool pool;
     PvkDescriptorSet sets[2][BANDS], skySet;
     PvkCommandPool commandPool;
-    PvkCommandBuffer cmd;
+    PvkCommandBuffer cmd, cmds[2][2];
     PvkFence fence;
     PvkSemaphore imageAvailable, renderDone;
     MATRIX proj;
@@ -207,6 +210,9 @@ int main(void)
         CHECK(make_buffer(physicalDevice, device, (ROWS + 2) * COLS * sizeof(float), &heights[b], (void **)&mapped[b]));
         memset(mapped[b], 0, (ROWS + 2) * COLS * sizeof(float));
     }
+    /* The drop: a uniform buffer that stays mapped and is written every frame. */
+    CHECK(make_buffer(physicalDevice, device, 16, &dropBuffer, (void **)&drop));
+    memset(drop, 0, 16);
     CHECK(make_buffer(physicalDevice, device, CELLS * 4 * sizeof(float), &surface, (void **)&surfaceData));
     memset(surfaceData, 0, CELLS * 4 * sizeof(float));
     for (int i = 0; i < CELLS; i++)
@@ -249,13 +255,14 @@ int main(void)
     CHECK(pvklLoadShader(device, "host:build/water_vert.pvs", &vs));
     CHECK(pvklLoadShader(device, "host:build/water_frag.pvs", &fs));
 
-    /* The compute shader's three storage blocks; one layout serves both pipelines. */
+    /* The compute shader's three storage blocks and its uniform block; one layout serves both pipelines. */
     PvkDescriptorSetLayoutBinding bindings[] = {
         { .binding = 0, .descriptorType = PVK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = PVK_SHADER_STAGE_COMPUTE_BIT },
         { .binding = 1, .descriptorType = PVK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = PVK_SHADER_STAGE_COMPUTE_BIT },
         { .binding = 2, .descriptorType = PVK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = PVK_SHADER_STAGE_COMPUTE_BIT },
+        { .binding = 3, .descriptorType = PVK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 1, .stageFlags = PVK_SHADER_STAGE_COMPUTE_BIT },
     };
-    PvkDescriptorSetLayoutCreateInfo setLayoutInfo = { .bindingCount = 3, .bindings = bindings };
+    PvkDescriptorSetLayoutCreateInfo setLayoutInfo = { .bindingCount = 4, .bindings = bindings };
     CHECK(pvkCreateDescriptorSetLayout(device, &setLayoutInfo, &setLayout));
     /* Set 1: the sky the water's fragment shader samples. */
     PvkDescriptorSetLayoutBinding skyBinding = {
@@ -263,7 +270,7 @@ int main(void)
         .stageFlags = PVK_SHADER_STAGE_FRAGMENT };
     PvkDescriptorSetLayoutCreateInfo skyLayoutInfo = { .bindingCount = 1, .bindings = &skyBinding };
     CHECK(pvkCreateDescriptorSetLayout(device, &skyLayoutInfo, &skyLayout));
-    /* The drop (bytes 0..15) and the matrix (16..79) overlap no stage's block, but one range keeps them both set across the two pipelines. */
+    /* The band (bytes 0..15) and the matrix (16..79) overlap no stage's block, but one range keeps them both set across the two pipelines. */
     PvkPushConstantRange pushRange = { .stageFlags = PVK_SHADER_STAGE_VERTEX | PVK_SHADER_STAGE_COMPUTE_BIT, .offset = 0, .size = sizeof(Push) };
     PvkDescriptorSetLayout layoutSets[2] = { setLayout, skyLayout };
     PvkPipelineLayoutCreateInfo layoutInfo = {
@@ -283,8 +290,9 @@ int main(void)
      * rows of heights[1 - i] and of the surface to write: the frames alternate between the heights. */
     PvkDescriptorPoolSize poolSizes[] = {
         { PVK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 6 * BANDS }, { PVK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1 },
+        { PVK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2 * BANDS },
     };
-    PvkDescriptorPoolCreateInfo poolInfo = { .maxSets = 2 * BANDS + 1, .poolSizeCount = 2, .poolSizes = poolSizes };
+    PvkDescriptorPoolCreateInfo poolInfo = { .maxSets = 2 * BANDS + 1, .poolSizeCount = 3, .poolSizes = poolSizes };
     CHECK(pvkCreateDescriptorPool(device, &poolInfo, &pool));
     PvkDescriptorSetLayout setLayouts[BANDS];
     for (int b = 0; b < BANDS; b++)
@@ -297,12 +305,14 @@ int main(void)
             PvkDescriptorBufferInfo current = { heights[s], b * BAND * row, (BAND + 2) * row };
             PvkDescriptorBufferInfo next = { heights[1 - s], (b * BAND + 1) * row, BAND * row };
             PvkDescriptorBufferInfo out = { surface, b * BAND * row * 4, BAND * row * 4 };
+            PvkDescriptorBufferInfo rain = { dropBuffer, 0, PVK_WHOLE_SIZE };
             PvkWriteDescriptorSet writes[] = {
                 { .dstSet = sets[s][b], .dstBinding = 0, .descriptorType = PVK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .bufferInfo = &current },
                 { .dstSet = sets[s][b], .dstBinding = 1, .descriptorType = PVK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .bufferInfo = &next },
                 { .dstSet = sets[s][b], .dstBinding = 2, .descriptorType = PVK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .bufferInfo = &out },
+                { .dstSet = sets[s][b], .dstBinding = 3, .descriptorType = PVK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .bufferInfo = &rain },
             };
-            pvkUpdateDescriptorSets(device, 3, writes);
+            pvkUpdateDescriptorSets(device, 4, writes);
         }
     }
     PvkDescriptorSetAllocateInfo skyAllocInfo = { .descriptorPool = pool, .descriptorSetCount = 1, .setLayouts = &skyLayout };
@@ -344,12 +354,15 @@ int main(void)
     };
     CHECK(pvkCreateGraphicsPipeline(device, NULL, &drawInfo, &drawPipeline));
 
-    PvkCommandPoolCreateInfo commandPoolInfo = { .flags = 0, .maxQwords = 65535 };
+    /* The pool holds every recording at once: the upload and the four frames. */
+    PvkCommandPoolCreateInfo commandPoolInfo = { .flags = 0, .maxQwords = 4 * 65535 };
     CHECK(pvkCreateCommandPool(device, &commandPoolInfo, &commandPool));
     PvkCommandBufferAllocateInfo cmdInfo = {
         .commandPool = commandPool, .level = PVK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1,
     };
     CHECK(pvkAllocateCommandBuffers(device, &cmdInfo, &cmd));
+    cmdInfo.commandBufferCount = 4;
+    CHECK(pvkAllocateCommandBuffers(device, &cmdInfo, &cmds[0][0]));
     CHECK(pvkCreateFence(device, NULL, &fence));
     CHECK(pvkCreateSemaphore(device, NULL, &imageAvailable));
     CHECK(pvkCreateSemaphore(device, NULL, &renderDone));
@@ -420,90 +433,97 @@ int main(void)
 
     printf("water: running, %u of %u quads drawn\n", (unsigned)(indexCount / 6), (unsigned)((COLS - 1) * (ROWS - 1)));
 
+    /* The surface stays still; the camera stands low over the water, looking out across it. */
+    matrix_unit(push.mvp);
+    matrix_rotate(push.mvp, push.mvp, tilt);
+    matrix_translate(push.mvp, push.mvp, move);
+    matrix_multiply(push.mvp, push.mvp, proj);
+    matrix_multiply(moonMvp, moonModel, push.mvp);
+
+    /* Recorded once: one command buffer for each pair of height buffers a frame reads and swapchain
+     * image, submitted every frame that has the pair and acquires the image. */
+    for (uint32_t current = 0; current < 2; current++) {
+        for (uint32_t i = 0; i < imageCount; i++) {
+            PvkCommandBuffer cmd = cmds[current][i];
+            size_t offsets[2] = { 0, 0 };
+
+            CHECK(pvkBeginCommandBuffer(cmd, &beginInfo));
+
+            /* One step of the waves, band by band: 5 x BAND work groups of 8 invocations, 5 per row.
+             * Each band's first row goes with its dispatch as a push constant. */
+            pvkCmdBindPipeline(cmd, PVK_PIPELINE_BIND_POINT_COMPUTE, computePipeline);
+            memset(push.band, 0, sizeof(push.band));
+            pvkCmdPushConstants(cmd, layout, PVK_SHADER_STAGE_VERTEX | PVK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Push), &push);
+            for (int b = 0; b < BANDS; b++) {
+                push.band[0] = (float)(b * BAND);
+                pvkCmdPushConstants(cmd, layout, PVK_SHADER_STAGE_VERTEX | PVK_SHADER_STAGE_COMPUTE_BIT, 0, 16, push.band);
+                pvkCmdBindDescriptorSets(cmd, PVK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &sets[current][b], 0, NULL);
+                pvkCmdDispatch(cmd, COLS / 4 / 8, BAND, 1);
+            }
+
+            /* The mesh reads what the dispatch wrote as vertex attributes. */
+            PvkBufferMemoryBarrier toVertices = {
+                .srcAccessMask = PVK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = PVK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT,
+                .srcQueueFamilyIndex = PVK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = PVK_QUEUE_FAMILY_IGNORED,
+                .buffer = surface, .offset = 0, .size = PVK_WHOLE_SIZE,
+            };
+            pvkCmdPipelineBarrier(cmd, PVK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, PVK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0,
+                                  0, NULL, 1, &toVertices, 0, NULL);
+
+            PvkRenderingInfo rendering = {
+                .renderArea = { 0, 0, WIDTH, HEIGHT },
+                .colorAttachment = {
+                    .imageView  = views[i],
+                    .loadOp     = PVK_ATTACHMENT_LOAD_OP_CLEAR,
+                    .storeOp    = PVK_ATTACHMENT_STORE_OP_STORE,
+                    .clearValue = { .color = { { 0.02f, 0.03f, 0.06f, 1.0f } } },
+                },
+                .depthAttachment = {
+                    .imageView  = depthView,
+                    .loadOp     = PVK_ATTACHMENT_LOAD_OP_CLEAR,
+                    .storeOp    = PVK_ATTACHMENT_STORE_OP_DONT_CARE,
+                    .clearValue = { .depthStencil = { .depth = 1.0f } },
+                },
+            };
+            pvkCmdBeginRendering(cmd, &rendering);
+            pvkCmdBindPipeline(cmd, PVK_PIPELINE_BIND_POINT_GRAPHICS, drawPipeline);
+            pvkCmdBindDescriptorSets(cmd, PVK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1, 1, &skySet, 0, NULL);
+            PvkBuffer vertexBuffers[2] = { grid, surface };
+            pvkCmdBindVertexBuffers(cmd, 0, 2, vertexBuffers, offsets);
+            pvkCmdBindIndexBuffer(cmd, indexBuffer, 0, PVK_INDEX_TYPE_UINT16);
+            pvkCmdDrawIndexed(cmd, indexCount, 1, 0, 0, 0);
+            /* The moon, with its own matrix (bytes 16..79 of the push constants). */
+            PvkBuffer moonBuffers[2] = { moonGrid, moonSurface };
+            pvkCmdBindVertexBuffers(cmd, 0, 2, moonBuffers, offsets);
+            pvkCmdPushConstants(cmd, layout, PVK_SHADER_STAGE_VERTEX | PVK_SHADER_STAGE_COMPUTE_BIT, 16, 64, moonMvp);
+            pvkCmdDraw(cmd, MOON_SEGMENTS * 3, 1, 0, 0);
+            pvkCmdEndRendering(cmd);
+            CHECK(pvkEndCommandBuffer(cmd));
+        }
+    }
+
     for (unsigned frame = 0;; frame++) {
         uint32_t imageIndex, current = frame & 1;
-        size_t offsets[2] = { 0, 0 };
-        float dropRow;
 
-        /* A small drop every 20 frames at a random cell (as many per area as every 60 frames on the
-         * 64x64 grid), the first one in front of the camera. */
-        memset(push.drop, 0, sizeof(push.drop));
-        if (frame % 20 == 0) {
-            push.drop[0] = frame ? (float)(3 + rand() % (COLS - 6)) : COLS / 2;
-            push.drop[1] = frame ? (float)(3 + rand() % (ROWS - 6)) : 46.0f;
-            push.drop[2] = frame ? 0.6f + 0.2f * (float)(rand() % 4) : 1.5f;
-            push.drop[3] = 1.0f / 3.0f;
-        }
-        dropRow = push.drop[1];
-        /* The surface stays still; the camera stands low over the water, looking out across it. */
-        matrix_unit(push.mvp);
-        matrix_rotate(push.mvp, push.mvp, tilt);
-        matrix_translate(push.mvp, push.mvp, move);
-        matrix_multiply(push.mvp, push.mvp, proj);
-        matrix_multiply(moonMvp, moonModel, push.mvp);
-
-        /* The command buffer is re-recorded below, so the previous frame (or the upload) must be done with it. */
+        /* The dispatches read the uniform buffer when they run, so the previous frame (or the upload)
+         * must be done with it. */
         CHECK(pvkWaitForFences(device, 1, &fence));
         CHECK(pvkResetFences(device, 1, &fence));
-        CHECK(pvkAcquireNextImage(device, swapchain, UINT64_MAX, imageAvailable, NULL, &imageIndex));
-
-        CHECK(pvkResetCommandPool(device, commandPool, 0));
-        CHECK(pvkBeginCommandBuffer(cmd, &beginInfo));
-
-        /* One step of the waves, band by band: 5 x BAND work groups of 8 invocations, 5 per row. The
-         * drop's row is given from each band's first row. */
-        pvkCmdBindPipeline(cmd, PVK_PIPELINE_BIND_POINT_COMPUTE, computePipeline);
-        pvkCmdPushConstants(cmd, layout, PVK_SHADER_STAGE_VERTEX | PVK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Push), &push);
-        for (int b = 0; b < BANDS; b++) {
-            push.drop[1] = dropRow - (float)(b * BAND);
-            pvkCmdPushConstants(cmd, layout, PVK_SHADER_STAGE_VERTEX | PVK_SHADER_STAGE_COMPUTE_BIT, 0, 16, push.drop);
-            pvkCmdBindDescriptorSets(cmd, PVK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &sets[current][b], 0, NULL);
-            pvkCmdDispatch(cmd, COLS / 4 / 8, BAND, 1);
+        /* A small drop every 20 frames at a random cell (as many per area as every 60 frames on the
+         * 64x64 grid), the first one in front of the camera. */
+        memset(drop, 0, 16);
+        if (frame % 20 == 0) {
+            drop[0] = frame ? (float)(3 + rand() % (COLS - 6)) : COLS / 2;
+            drop[1] = frame ? (float)(3 + rand() % (ROWS - 6)) : 46.0f;
+            drop[2] = frame ? 0.6f + 0.2f * (float)(rand() % 4) : 1.5f;
+            drop[3] = 1.0f / 3.0f;
         }
-
-        /* The mesh reads what the dispatch wrote as vertex attributes. */
-        PvkBufferMemoryBarrier toVertices = {
-            .srcAccessMask = PVK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = PVK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT,
-            .srcQueueFamilyIndex = PVK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = PVK_QUEUE_FAMILY_IGNORED,
-            .buffer = surface, .offset = 0, .size = PVK_WHOLE_SIZE,
-        };
-        pvkCmdPipelineBarrier(cmd, PVK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, PVK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0,
-                              0, NULL, 1, &toVertices, 0, NULL);
-
-        PvkRenderingInfo rendering = {
-            .renderArea = { 0, 0, WIDTH, HEIGHT },
-            .colorAttachment = {
-                .imageView  = views[imageIndex],
-                .loadOp     = PVK_ATTACHMENT_LOAD_OP_CLEAR,
-                .storeOp    = PVK_ATTACHMENT_STORE_OP_STORE,
-                .clearValue = { .color = { { 0.02f, 0.03f, 0.06f, 1.0f } } },
-            },
-            .depthAttachment = {
-                .imageView  = depthView,
-                .loadOp     = PVK_ATTACHMENT_LOAD_OP_CLEAR,
-                .storeOp    = PVK_ATTACHMENT_STORE_OP_DONT_CARE,
-                .clearValue = { .depthStencil = { .depth = 1.0f } },
-            },
-        };
-        pvkCmdBeginRendering(cmd, &rendering);
-        pvkCmdBindPipeline(cmd, PVK_PIPELINE_BIND_POINT_GRAPHICS, drawPipeline);
-        pvkCmdBindDescriptorSets(cmd, PVK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1, 1, &skySet, 0, NULL);
-        PvkBuffer vertexBuffers[2] = { grid, surface };
-        pvkCmdBindVertexBuffers(cmd, 0, 2, vertexBuffers, offsets);
-        pvkCmdBindIndexBuffer(cmd, indexBuffer, 0, PVK_INDEX_TYPE_UINT16);
-        pvkCmdDrawIndexed(cmd, indexCount, 1, 0, 0, 0);
-        /* The moon, with its own matrix (bytes 16..79 of the push constants). */
-        PvkBuffer moonBuffers[2] = { moonGrid, moonSurface };
-        pvkCmdBindVertexBuffers(cmd, 0, 2, moonBuffers, offsets);
-        pvkCmdPushConstants(cmd, layout, PVK_SHADER_STAGE_VERTEX | PVK_SHADER_STAGE_COMPUTE_BIT, 16, 64, moonMvp);
-        pvkCmdDraw(cmd, MOON_SEGMENTS * 3, 1, 0, 0);
-        pvkCmdEndRendering(cmd);
-        CHECK(pvkEndCommandBuffer(cmd));
+        CHECK(pvkAcquireNextImage(device, swapchain, UINT64_MAX, imageAvailable, NULL, &imageIndex));
 
         PvkPipelineStageFlags waitStage = PVK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
         PvkSubmitInfo submit = {
             .waitSemaphoreCount   = 1, .waitSemaphores   = &imageAvailable, .waitDstStageMask = &waitStage,
-            .commandBufferCount   = 1, .commandBuffers   = &cmd,
+            .commandBufferCount   = 1, .commandBuffers   = &cmds[current][imageIndex],
             .signalSemaphoreCount = 1, .signalSemaphores = &renderDone,
         };
         CHECK(pvkQueueSubmit(queue, 1, &submit, fence));

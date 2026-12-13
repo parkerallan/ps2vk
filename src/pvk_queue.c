@@ -568,6 +568,41 @@ static struct PvkSubmission *ring_take(PvkQueue queue)
     return &queue->ring[queue->tail];
 }
 
+/* Queues the filled entries ring[first..tail) and builds the indirect draws their chains stop for. */
+static PvkResult submit_start(PvkQueue queue, uint32_t first, uint32_t *stops)
+{
+    PvkResult res = PVK_SUCCESS;
+    uint32_t i;
+
+    /* Writes back the data cache (vertex buffers and the SIGNAL IDs included) before sending. */
+    FlushCache(0);
+
+    DI();
+    for (i = first; i != queue->tail; i = (i + 1) % PVK_MAX_PENDING_SUBMISSIONS)
+        queue->ring[i].state = 1;
+    pvk_queue_kick(queue);
+    EI();
+
+    /* Each indirect draw stops its chain: read its commands, build the draws, let the chain go on. */
+    while (*stops) {
+        const struct PvkReadback *rb;
+        PvkResult built;
+        int done = 1;
+
+        WaitSema(queue->indirect);
+        rb    = queue->device->readback.rb;
+        built = pvk_cmd_build_indirect(rb->indirectCmd, rb->indirectIndex, &done);
+        if (built != PVK_SUCCESS)
+            res = built;
+        FlushCache(0);
+        DI();
+        indirect_resume(queue->device, done);
+        EI();
+        *stops -= done != 0;
+    }
+    return res;
+}
+
 PvkResult pvkQueueSubmit(PvkQueue queue, uint32_t submitCount, const PvkSubmitInfo *submits, PvkFence fence)
 {
     uint32_t s, c, i, first, n = 0, stops = 0;
@@ -613,15 +648,25 @@ PvkResult pvkQueueSubmit(PvkQueue queue, uint32_t submitCount, const PvkSubmitIn
     fence->pending  = 1;
     queue->last     = fence;
 
+    res = PVK_SUCCESS;
     /* Fill the entries unqueued, so no handler starts one before the cache is written back. */
     first = queue->tail;
     for (s = 0; s < submitCount; s++) {
         const PvkSubmitInfo *si = &submits[s];
         uint32_t entries = si->commandBufferCount ? si->commandBufferCount : 1;
         for (c = 0; c < entries; c++) {
-            struct PvkSubmission *e = ring_take(queue);
+            struct PvkSubmission *e;
             PvkCommandBuffer cmd = si->commandBufferCount ? si->commandBuffers[c] : NULL;
             int last = s == submitCount - 1 && c == entries - 1;
+
+            /* The ring is full of this call's own entries: send them, so they finish and free theirs. */
+            if ((queue->tail + 1) % PVK_MAX_PENDING_SUBMISSIONS == queue->head && first != queue->tail) {
+                PvkResult started = submit_start(queue, first, &stops);
+                if (started != PVK_SUCCESS)
+                    res = started;
+                first = queue->tail;
+            }
+            e = ring_take(queue);
 
             e->cmd    = cmd;
             e->fence  = last ? fence : NULL;
@@ -647,34 +692,10 @@ PvkResult pvkQueueSubmit(PvkQueue queue, uint32_t submitCount, const PvkSubmitIn
             queue->tail = (queue->tail + 1) % PVK_MAX_PENDING_SUBMISSIONS;
         }
     }
-    /* Writes back the data cache (vertex buffers and the SIGNAL IDs included) before sending. */
-    FlushCache(0);
-
-    DI();
-    for (i = first; i != queue->tail; i = (i + 1) % PVK_MAX_PENDING_SUBMISSIONS)
-        queue->ring[i].state = 1;
-    pvk_queue_kick(queue);
-    EI();
-
-    /* Each indirect draw stops its chain: read its commands, build the draws, let the chain go on. */
-    res = PVK_SUCCESS;
-    while (stops) {
-        const struct PvkReadback *rb;
-        PvkResult built;
-        int done = 1;
-
-        WaitSema(queue->indirect);
-        rb    = queue->device->readback.rb;
-        built = pvk_cmd_build_indirect(rb->indirectCmd, rb->indirectIndex, &done);
-        if (built != PVK_SUCCESS)
-            res = built;
-        FlushCache(0);
-        DI();
-        indirect_resume(queue->device, done);
-        EI();
-        stops -= done != 0;
+    {
+        PvkResult started = submit_start(queue, first, &stops);
+        return started != PVK_SUCCESS ? started : res;
     }
-    return res;
 }
 
 PvkResult pvkCreateFence(PvkDevice device, const PvkFenceCreateInfo *info, PvkFence *fence)

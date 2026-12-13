@@ -21,8 +21,15 @@ layout(std430, set = 0, binding = 2) writeonly buffer Surface {
     vec4 s[];
 } surface;
 
+// The drop of this frame, written every frame into the uniform buffer: the dispatches
+// read the buffer when the command buffer is submitted. Set 0, binding 3.
+layout(set = 0, binding = 3) uniform Rain {
+    vec4 drop; // x: the column a drop lands on; y: its row, counted from the grid's first row; z: its strength (0 = none); w: 1 / radius^2
+} rain;
+
+// Per dispatch, set when the dispatch is recorded.
 layout(push_constant) uniform Push {
-    vec4 drop; // x: the column a drop lands on; y: its row, counted from the band's first row; z: its strength (0 = none); w: 1 / radius^2
+    vec4 band; // x: the band's first row, counted from the grid's first row
 } pc;
 
 const uint ROW = 40u; // vec4s per row
@@ -50,10 +57,10 @@ void main()
 
     // A drop pushes the surface down in a cone around the cell it lands on.
     vec4 x = vec4(float(c * 4u)) + vec4(0.0, 1.0, 2.0, 3.0);
-    vec4 dx = x - vec4(pc.drop.x);
-    float dy = float(r) - pc.drop.y;
+    vec4 dx = x - vec4(rain.drop.x);
+    float dy = float(r) + pc.band.x - rain.drop.y;
     vec4 d2 = dx * dx + vec4(dy * dy);
-    wave -= pc.drop.z * max(vec4(0.0), vec4(1.0) - d2 * pc.drop.w);
+    wave -= rain.drop.z * max(vec4(0.0), vec4(1.0) - d2 * rain.drop.w);
     wave *= 0.88;
     next.h[i] = wave;
 

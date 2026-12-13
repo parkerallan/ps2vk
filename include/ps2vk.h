@@ -1680,7 +1680,7 @@ typedef struct PvkShaderCode {
 
     const uint32_t *vu1CodeStart;          /**< Every stage but fragment: start of the VU1 microcode, copied out of the .pvs file. */
     const uint32_t *vu1CodeEnd;            /**< Every stage but fragment: end of the VU1 microcode. */
-    const uint32_t *vu1Convert;            /**< Vertex: the input conversion block in the microcode, preceded by one load per input: a branch, its delay slot, then 4 instructions per input (itof0 with loi scale, muli with loi -1, maxi, mul by VF00). pvkCreateGraphicsPipeline() rewrites the block in its copy of the code for each attribute's format and points each load at the input's qword of the vertex or the instance. */
+    const uint32_t *vu1Convert;            /**< Vertex: the input conversion block in the microcode, preceded by one load per input: a branch, its delay slot, then 4 rows of one instruction per input (itof0, muli, maxi, mul by VF00). The instruction before an input's muli holds the input's scale in a loi, the last muli holds -1 for the maxi row. pvkCreateGraphicsPipeline() rewrites the block in its copy of the code for each attribute's format and points each load at the input's qword of the vertex or the instance. */
     uint32_t        vu1ClampCount;         /**< Every stage but fragment: number of entries in vu1Clamps. */
     const uint32_t *const *vu1Clamps;      /**< Every stage but fragment: the run-time index clamps in the microcode, 3 instruction pairs each, NOP'd in the pipeline's copy unless the device has robustBufferAccess. */
     uint32_t        vu1SpecConstantCount;  /**< Every stage but fragment: number of entries in vu1SpecConstants. */
@@ -1735,7 +1735,7 @@ typedef struct PvkShaderCode {
 /** @brief The first word of a .pvs file: "PVS1". */
 #define PVK_PVS_MAGIC   0x31535650u
 /** @brief The .pvs layout version PvkPvsHeader describes. */
-#define PVK_PVS_VERSION 4u
+#define PVK_PVS_VERSION 5u
 
 /** @brief One specialization constant of a vertex shader in a .pvs file. */
 typedef struct PvkPvsSpecConstant {
@@ -3632,7 +3632,10 @@ typedef struct PvkSubmitInfo {
  * DMAC and vblank interrupt handlers, each as soon as the queue's channel
  * (VIF1 for the graphics queue, GIF for the transfer queue) is free and its
  * wait semaphores are signaled, so the GS may still be drawing the chain
- * before it. The call sleeps only while the ring is full. Each chain ends
+ * before it. The call sleeps only while the ring is full. The ring holds
+ * 7 chains at a time: a call with more command buffers than the ring has
+ * room for queues the ones placed so far and sleeps until their chains
+ * finish and free ring entries for the rest. Each chain ends
  * with a GS SIGNAL whose ID names the queue and ring entry; its INTC_GS
  * handler reads the ID back from SIGLBLID, signals the submit's semaphores
  * after the submit's last chain and the fence after the last chain of the
@@ -3647,6 +3650,17 @@ typedef struct PvkSubmitInfo {
  * their buffer, or cuts the patches, builds the draws and lets the chain go
  * on, so the call returns once the last such draw of its command buffers
  * has been reached.
+ *
+ * A command buffer recorded without
+ * PVK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT may be submitted again
+ * without recording again: the call rewrites only the GS SIGNAL at the end
+ * of the chain. The recording holds the attachments, the pipelines, the
+ * descriptor set bindings, the push constant values and the indices of
+ * indexed draws; the contents of uniform, storage and vertex buffers are
+ * read when the chain runs, so values written into those buffers before a
+ * submit reach the draws of that submit. The attachments being in the
+ * recording, a frame that draws into a swapchain image needs one recording
+ * per swapchain image.
  *
  * @param queue The queue.
  * @param submitCount Number of entries in submits.
@@ -4052,6 +4066,345 @@ void pvklFreeImage(PvklImage *image);
  *         side. The reason is printed.
  */
 PvkResult pvklGenerateMipmaps(PvklImage *image, uint32_t mipLevels, PvkBufferImageCopy *regions);
+
+/** @brief First four bytes of a model file written by tools/meshc: the characters P, V, K, M. */
+#define PVKL_MODEL_MAGIC 0x4D4B5650u
+
+/** @brief The model file layout version PvklModelHeader describes. */
+#define PVKL_MODEL_VERSION 2
+
+/** @brief Value of an index that names nothing: a mesh without a material or a skin, a material without a texture, a node without a parent. */
+#define PVKL_NONE 0xFFFFFFFFu
+
+/** @brief Most vertex attributes of a PvklMesh: one of each PvklAttribute. */
+#define PVKL_MAX_MESH_ATTRIBUTES 7
+
+/** @brief Size of the buffer a node's or a clip's name is kept in: a longer glTF name is cut to PVKL_MAX_NAME - 1 characters. */
+#define PVKL_MAX_NAME 32
+
+/** @brief A vertex attribute of a model; the value is the shader input location of the attribute. */
+typedef enum PvklAttribute {
+    PVKL_ATTRIBUTE_POSITION = 0, /**< glTF POSITION: 3 components. */
+    PVKL_ATTRIBUTE_NORMAL   = 1, /**< glTF NORMAL: 3 components. */
+    PVKL_ATTRIBUTE_TEXCOORD = 2, /**< glTF TEXCOORD_0: 2 components, 0, 0 at the top left texel of the texture. */
+    PVKL_ATTRIBUTE_COLOR    = 3, /**< glTF COLOR_0: red, green, blue, alpha; alpha is 1 when the glTF color has 3 components. */
+    PVKL_ATTRIBUTE_JOINTS   = 4, /**< glTF JOINTS_0: 4 indices into PvklSkin's joints. */
+    PVKL_ATTRIBUTE_WEIGHTS  = 5, /**< glTF WEIGHTS_0: the weight of each of the 4 joints; the 4 weights add up to 1. */
+    PVKL_ATTRIBUTE_TANGENT  = 6  /**< glTF TANGENT: the tangent's x, y, z, a unit vector, and w, 1 or -1: the bitangent is cross(normal, tangent) times w. */
+} PvklAttribute;
+
+/**
+ * @brief One draw of a model: a glTF primitive, with one vertex binding per attribute.
+ *
+ * Part of the model file. Each attribute is a run of @c vertexCount
+ * elements of one format in PvklModel::vertexBuffer, so attribute n is
+ * binding n: bindings[n] and attributes[n] go into
+ * PvkGraphicsPipelineCreateInfo as they are, and vertexOffsets[n] is the
+ * offset pvkCmdBindVertexBuffers() takes for binding n.
+ *
+ * | Position format | Position of a vertex in the node's space |
+ * | --- | --- |
+ * | PVK_FORMAT_R32G32B32_SFLOAT | The value the shader reads. @c positionScale is 1, 1, 1 and @c positionOffset is 0, 0, 0. |
+ * | An SNORM format | The value the shader reads, -1..1, times @c positionScale plus @c positionOffset: the mesh's bounding box is stored across -1..1 on each axis. |
+ * | A UNORM format | The value the shader reads, 0..1, times @c positionScale plus @c positionOffset: the mesh's bounding box is stored across 0..1 on each axis. |
+ */
+typedef struct PvklMesh {
+    PvkPrimitiveTopology    topology;       /**< From the glTF primitive's mode; PVK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP for a primitive of mode TRIANGLES with indices. */
+    uint32_t                material;       /**< Index into PvklModel::materials, or PVKL_NONE. */
+    uint32_t                node;           /**< Index into PvklModel::nodes of the node the mesh hangs on. */
+    uint32_t                skin;           /**< Index into PvklModel::skins, or PVKL_NONE for a mesh without joints. */
+    uint32_t                vertexCount;    /**< Vertices of the mesh, at most 65536. */
+    uint32_t                indexCount;     /**< Indices of the mesh, for pvkCmdDrawIndexed(); 0 for a mesh without indices, drawn with pvkCmdDraw(). */
+    uint32_t                firstIndex;     /**< The mesh's first index in PvklModel::indexBuffer, counted in indices. */
+    uint32_t                attributeCount; /**< Attributes of the mesh, and bindings. */
+    PvkVertexInputBinding   bindings[PVKL_MAX_MESH_ATTRIBUTES];      /**< Binding n: number n, the stride of attribute n's format, PVK_VERTEX_INPUT_RATE_VERTEX. */
+    PvkVertexInputAttribute attributes[PVKL_MAX_MESH_ATTRIBUTES];    /**< Attribute n: location the attribute's PvklAttribute, binding n, the format named to tools/meshc, offset 0. In PvklAttribute order. */
+    uint32_t                vertexOffsets[PVKL_MAX_MESH_ATTRIBUTES]; /**< Byte offset of binding n in PvklModel::vertexBuffer, a multiple of 16. */
+    float                   positionScale[3];  /**< See the table above. */
+    float                   positionOffset[3]; /**< See the table above. */
+} PvklMesh;
+
+/** @brief A glTF material's alphaMode: what the alpha of the base color stands for. */
+typedef enum PvklAlphaMode {
+    PVKL_ALPHA_MODE_OPAQUE = 0, /**< The alpha is not used; the mesh is drawn without blending. */
+    PVKL_ALPHA_MODE_MASK   = 1, /**< A pixel whose alpha is below PvklMaterial::alphaCutoff is not drawn: an alpha test, GS TEST.ATE. */
+    PVKL_ALPHA_MODE_BLEND  = 2  /**< The alpha blends the pixel with the pixel behind: PvkPipelineColorBlendAttachmentState, GS ALPHA. */
+} PvklAlphaMode;
+
+/**
+ * @brief A glTF material: every property of the glTF 2.0 material without extensions. Part of the model file.
+ *
+ * The values are the glTF file's, or the glTF default where the file
+ * has none. A texture member is an index into PvklModel::textures, or
+ * PVKL_NONE for a material without that texture. Every texture is read
+ * with PVKL_ATTRIBUTE_TEXCOORD. The application's pipelines and shaders
+ * carry the values out: pvklLoadModel() sets no pipeline state.
+ *
+ * | glTF property | Members | Default |
+ * | --- | --- | --- |
+ * | pbrMetallicRoughness.baseColorFactor, baseColorTexture | @c baseColorFactor, @c baseColorTexture | 1, 1, 1, 1 |
+ * | pbrMetallicRoughness.metallicFactor, roughnessFactor, metallicRoughnessTexture | @c metallicFactor, @c roughnessFactor, @c metallicRoughnessTexture | 1, 1 |
+ * | normalTexture and its scale | @c normalTexture, @c normalScale | 1 |
+ * | occlusionTexture and its strength | @c occlusionTexture, @c occlusionStrength | 1 |
+ * | emissiveFactor, emissiveTexture | @c emissiveFactor, @c emissiveTexture | 0, 0, 0 |
+ * | alphaMode, alphaCutoff | @c alphaMode, @c alphaCutoff | PVKL_ALPHA_MODE_OPAQUE, 0.5 |
+ * | doubleSided | @c doubleSided | 0 |
+ */
+typedef struct PvklMaterial {
+    float         baseColorFactor[4];       /**< Red, green, blue, alpha, 0 to 1; multiplied with the base color texture's texel. */
+    float         metallicFactor;           /**< 0 to 1; multiplied with the blue of the metallic-roughness texture's texel. */
+    float         roughnessFactor;          /**< 0 to 1; multiplied with the green of the metallic-roughness texture's texel. */
+    uint32_t      baseColorTexture;         /**< Red, green, blue and alpha of the surface. */
+    uint32_t      metallicRoughnessTexture; /**< Roughness in green, metallic in blue. */
+    uint32_t      normalTexture;            /**< A normal in tangent space: red, green, blue 0 to 1 stand for x, y, z -1 to 1. Needs PVKL_ATTRIBUTE_TANGENT. */
+    float         normalScale;              /**< Multiplied with the x and y of the normal texture's normal. */
+    uint32_t      occlusionTexture;         /**< Red: 1 where indirect light reaches the surface, 0 where none does. */
+    float         occlusionStrength;        /**< 0 to 1: how much of the occlusion texture's darkening is applied. */
+    uint32_t      emissiveTexture;          /**< Red, green, blue of the light the surface gives off. */
+    float         emissiveFactor[3];        /**< Red, green, blue; multiplied with the emissive texture's texel. */
+    PvklAlphaMode alphaMode;                /**< What the alpha of the base color stands for. */
+    float         alphaCutoff;              /**< With PVKL_ALPHA_MODE_MASK: the alpha below which a pixel is not drawn, 0 to 1. */
+    uint32_t      doubleSided;              /**< 1: both faces are drawn, PVK_CULL_MODE_NONE; 0: back faces are culled. */
+} PvklMaterial;
+
+/** @brief A glTF node: a place in the model's hierarchy that meshes hang on and that skins use as joints. Part of the model file. */
+typedef struct PvklNode {
+    char     name[PVKL_MAX_NAME]; /**< The glTF name, zero terminated; empty for a node without one. */
+    uint32_t parent;              /**< Index into PvklModel::nodes, lower than the node's own index, or PVKL_NONE for a root. */
+    float    translation[3];      /**< Translation from the parent. */
+    float    rotation[4];         /**< Rotation from the parent, a unit quaternion: x, y, z, w. */
+    float    scale[3];            /**< Scale from the parent. */
+} PvklNode;
+
+/** @brief A glTF skin: the nodes a skinned mesh's PVKL_ATTRIBUTE_JOINTS values name. Part of the model file. */
+typedef struct PvklSkin {
+    uint32_t jointCount;         /**< Joints of the skin, at most PVK_MAX_UNIFORM_BYTES / 64. */
+    uint32_t jointsOffset;       /**< Bytes from PvklModel::file to @c jointCount uint32_t: joint j's index into PvklModel::nodes. */
+    uint32_t inverseBindOffset;  /**< Bytes from PvklModel::file to @c jointCount matrices of 16 floats, column-major: joint j's inverse bind matrix. */
+} PvklSkin;
+
+/** @brief Which member of a PvklNode a PvklChannel animates. */
+typedef enum PvklChannelPath {
+    PVKL_CHANNEL_PATH_TRANSLATION = 0, /**< PvklNode::translation: 3 floats per key. */
+    PVKL_CHANNEL_PATH_ROTATION    = 1, /**< PvklNode::rotation: 4 floats per key. */
+    PVKL_CHANNEL_PATH_SCALE       = 2  /**< PvklNode::scale: 3 floats per key. */
+} PvklChannelPath;
+
+/** @brief How a PvklChannel's value is found between two keys. */
+typedef enum PvklInterpolation {
+    PVKL_INTERPOLATION_STEP   = 0, /**< The value of the earlier key. */
+    PVKL_INTERPOLATION_LINEAR = 1  /**< A blend of the two keys by time; a rotation is blended along the shorter arc. */
+} PvklInterpolation;
+
+/** @brief One animated member of one node in a clip: keys of a time and a value. Part of the model file. */
+typedef struct PvklChannel {
+    uint32_t          node;          /**< Index into PvklModel::nodes. */
+    PvklChannelPath   path;          /**< The member the keys replace. */
+    PvklInterpolation interpolation; /**< Between keys. A glTF CUBICSPLINE channel is stored as PVKL_INTERPOLATION_LINEAR without its tangents. */
+    uint32_t          keyCount;      /**< Keys of the channel, at least 1. */
+    uint32_t          timesOffset;   /**< Bytes from PvklModel::file to @c keyCount floats: each key's time in seconds, rising. */
+    uint32_t          valuesOffset;  /**< Bytes from PvklModel::file to @c keyCount values of 3 or 4 floats, see PvklChannelPath. */
+} PvklChannel;
+
+/** @brief A glTF animation. Part of the model file. */
+typedef struct PvklClip {
+    char     name[PVKL_MAX_NAME]; /**< The glTF name, zero terminated; empty for an animation without one. */
+    float    duration;            /**< Time of the clip's last key, in seconds. */
+    uint32_t channelCount;        /**< Channels of the clip. */
+    uint32_t channelsOffset;      /**< Bytes from PvklModel::file to @c channelCount PvklChannel. */
+} PvklClip;
+
+/** @brief A texture as the model file stores one. Read by pvklLoadModel(), which fills a PvklTexture from each. */
+typedef struct PvklModelTexture {
+    uint32_t  width;             /**< PvklTexture::width. */
+    uint32_t  height;            /**< PvklTexture::height. */
+    uint32_t  sourceWidth;       /**< PvklTexture::sourceWidth. */
+    uint32_t  sourceHeight;      /**< PvklTexture::sourceHeight. */
+    PvkFormat format;            /**< PvklTexture::format. */
+    uint32_t  texelOffset;       /**< Bytes from the start of the file to the texels, top row first, as pvkCmdCopyBufferToImage() reads them. */
+    uint32_t  texelSize;         /**< Bytes of texels. */
+    PvkFormat colorTableFormat;  /**< PvklTexture::colorTableFormat. */
+    uint32_t  colorTableEntries; /**< PvklTexture::colorTableEntries. */
+    uint32_t  colorTableOffset;  /**< Bytes from the start of the file to the color table. */
+    uint32_t  colorTableSize;    /**< Bytes of color table. */
+} PvklModelTexture;
+
+/**
+ * @brief The start of a model file written by tools/meshc.
+ *
+ * | Part of the file | Holds | Where pvklLoadModel() reads the part to |
+ * | --- | --- | --- |
+ * | Bytes 0 to @c headSize | This header, the PvklMesh, PvklMaterial, PvklModelTexture, PvklNode, PvklSkin and PvklClip arrays, and each skin's and each clip's data | One block of EE RAM, PvklModel::file |
+ * | @c vertexOffset, @c vertexSize bytes | Every mesh's vertex attributes | PvklModel::vertexBuffer |
+ * | @c indexOffset, @c indexSize bytes | Every mesh's 16-bit indices | PvklModel::indexBuffer |
+ * | The rest | Each texture's texels and color table | Each PvklTexture's staging buffers |
+ *
+ * Every number is little-endian. An offset of an array is in bytes from the
+ * start of the file.
+ */
+typedef struct PvklModelHeader {
+    uint32_t magic;          /**< PVKL_MODEL_MAGIC. */
+    uint32_t version;        /**< PVKL_MODEL_VERSION. */
+    uint32_t headSize;       /**< Bytes of the first part of the file. */
+    uint32_t fileSize;       /**< Bytes of the whole file. */
+    uint32_t meshCount;      /**< PvklMesh in the file. */
+    uint32_t meshOffset;     /**< Offset of the PvklMesh array. */
+    uint32_t materialCount;  /**< PvklMaterial in the file. */
+    uint32_t materialOffset; /**< Offset of the PvklMaterial array. */
+    uint32_t textureCount;   /**< PvklModelTexture in the file. */
+    uint32_t textureOffset;  /**< Offset of the PvklModelTexture array. */
+    uint32_t nodeCount;      /**< PvklNode in the file. */
+    uint32_t nodeOffset;     /**< Offset of the PvklNode array. */
+    uint32_t skinCount;      /**< PvklSkin in the file. */
+    uint32_t skinOffset;     /**< Offset of the PvklSkin array. */
+    uint32_t clipCount;      /**< PvklClip in the file. */
+    uint32_t clipOffset;     /**< Offset of the PvklClip array. */
+    uint32_t vertexOffset;   /**< Offset of the vertex attributes. */
+    uint32_t vertexSize;     /**< Bytes of vertex attributes, a multiple of 16. */
+    uint32_t indexOffset;    /**< Offset of the indices. */
+    uint32_t indexSize;      /**< Bytes of indices, a multiple of 16; 0 when no mesh has indices. */
+} PvklModelHeader;
+
+/** @brief A texture of a loaded model: the image in GS VRAM, the image's view and, for image formats PVK_FORMAT_T8 and PVK_FORMAT_T4, the color table. */
+typedef struct PvklTexture {
+    uint32_t        width;             /**< Width of the texture in texels: a power of two from 8 to 1024. */
+    uint32_t        height;            /**< Height of the texture in texels: a power of two from 8 to 1024. */
+    uint32_t        sourceWidth;       /**< Width of the glTF image, which fills the left @c sourceWidth texels of each row. */
+    uint32_t        sourceHeight;      /**< Height of the glTF image, which fills the top @c sourceHeight rows. */
+    PvkFormat       format;            /**< Image format of the texture. */
+    PvkFormat       colorTableFormat;  /**< Color table format; PVK_FORMAT_UNDEFINED when the texture has no color table. */
+    uint32_t        colorTableEntries; /**< Width of the color table: 256 or 16 colors; 0 when the texture has no color table. */
+    PvkImage        image;             /**< The texture. */
+    PvkImageView    view;              /**< A view of level 0 of @c image, for PvkDescriptorImageInfo::imageView. */
+    PvkImage        colorTable;        /**< The color table, for PvkDescriptorImageInfo::colorTable; NULL when the texture has no color table. */
+    PvkDeviceMemory memory;            /**< GS VRAM of @c image. */
+    PvkDeviceMemory colorTableMemory;  /**< GS VRAM of @c colorTable. */
+    PvkBuffer       staging;           /**< The texels in EE RAM until pvklFreeModelStaging(). */
+    PvkDeviceMemory stagingMemory;     /**< EE RAM of @c staging. */
+    PvkBuffer       colorTableStaging; /**< The color table in EE RAM until pvklFreeModelStaging(). */
+    PvkDeviceMemory colorTableStagingMemory; /**< EE RAM of @c colorTableStaging. */
+} PvklTexture;
+
+/** @brief A model read by pvklLoadModel(): the vertex buffer, index buffer and textures of a model file, and the file's meshes, materials, nodes, skins and clips. */
+typedef struct PvklModel {
+    PvkDevice              device;        /**< The device the buffers and textures belong to. */
+    const PvklModelHeader *file;          /**< The first PvklModelHeader::headSize bytes of the file, in EE RAM. */
+    uint32_t               meshCount;     /**< Elements of @c meshes. */
+    const PvklMesh        *meshes;        /**< One per draw. */
+    uint32_t               materialCount; /**< Elements of @c materials. */
+    const PvklMaterial    *materials;     /**< The glTF materials. */
+    uint32_t               textureCount;  /**< Elements of @c textures. */
+    PvklTexture           *textures;      /**< The textures the materials name. */
+    uint32_t               nodeCount;     /**< Elements of @c nodes. */
+    const PvklNode        *nodes;         /**< The glTF nodes, a parent before the parent's children. */
+    uint32_t               skinCount;     /**< Elements of @c skins. */
+    const PvklSkin        *skins;         /**< The glTF skins. */
+    uint32_t               clipCount;     /**< Elements of @c clips. */
+    const PvklClip        *clips;         /**< The glTF animations. */
+    PvkBuffer              vertexBuffer;  /**< Every mesh's vertex attributes, in EE RAM. */
+    PvkDeviceMemory        vertexMemory;  /**< EE RAM of @c vertexBuffer. */
+    PvkBuffer              indexBuffer;   /**< Every mesh's indices, PVK_INDEX_TYPE_UINT16, in EE RAM; NULL when no mesh has indices. */
+    PvkDeviceMemory        indexMemory;   /**< EE RAM of @c indexBuffer. */
+} PvklModel;
+
+/**
+ * @brief Reads a model file written by tools/meshc and creates the model's vertex buffer, index buffer and textures.
+ *
+ * tools/meshc runs on the PC and writes the file from a glTF 2.0 file
+ * (.gltf or .glb). Each option of tools/meshc names one format; a glTF
+ * file that has the attribute or a texture, with the option missing, is
+ * not converted.
+ *
+ * | Option of tools/meshc | Names | Formats the option takes |
+ * | --- | --- | --- |
+ * | \--position | Vertex format of PVKL_ATTRIBUTE_POSITION | PVK_FORMAT_R32G32B32_SFLOAT, PVK_FORMAT_R16G16B16_SNORM, PVK_FORMAT_R16G16B16_UNORM, PVK_FORMAT_R8G8B8_SNORM, PVK_FORMAT_R8G8B8_UNORM |
+ * | \--normal | Vertex format of PVKL_ATTRIBUTE_NORMAL | PVK_FORMAT_R32G32B32_SFLOAT, PVK_FORMAT_R16G16B16_SNORM, PVK_FORMAT_R8G8B8_SNORM |
+ * | \--texcoord | Vertex format of PVKL_ATTRIBUTE_TEXCOORD | PVK_FORMAT_R32G32_SFLOAT; PVK_FORMAT_R16G16_UNORM and PVK_FORMAT_R8G8_UNORM for coordinates within 0..1; PVK_FORMAT_R16G16_SNORM and PVK_FORMAT_R8G8_SNORM for coordinates within -1..1 |
+ * | \--color | Vertex format of PVKL_ATTRIBUTE_COLOR | PVK_FORMAT_R32G32B32A32_SFLOAT, PVK_FORMAT_R16G16B16A16_UNORM, PVK_FORMAT_R8G8B8A8_UNORM |
+ * | \--joints | Vertex format of PVKL_ATTRIBUTE_JOINTS | PVK_FORMAT_R16G16B16A16_USCALED, PVK_FORMAT_R8G8B8A8_USCALED |
+ * | \--weights | Vertex format of PVKL_ATTRIBUTE_WEIGHTS | PVK_FORMAT_R32G32B32A32_SFLOAT, PVK_FORMAT_R16G16B16A16_UNORM, PVK_FORMAT_R8G8B8A8_UNORM |
+ * | \--tangent | Vertex format of PVKL_ATTRIBUTE_TANGENT | PVK_FORMAT_R32G32B32A32_SFLOAT, PVK_FORMAT_R16G16B16A16_SNORM, PVK_FORMAT_R8G8B8A8_SNORM |
+ * | \--image-format | Image format of every texture | PVK_FORMAT_CT32, PVK_FORMAT_CT24, PVK_FORMAT_CT16, PVK_FORMAT_T8, PVK_FORMAT_T4 |
+ * | \--color-table-format | Color table format of every texture, with image format PVK_FORMAT_T8 or PVK_FORMAT_T4 | PVK_FORMAT_CT32, PVK_FORMAT_CT16 |
+ *
+ * A format is written without PVK_FORMAT_. The texels of each image format
+ * and the colors of each color table format are laid out as
+ * pvklLoadImage() lays them out; with image format PVK_FORMAT_T8 or
+ * PVK_FORMAT_T4 tools/meshc numbers the colors. tools/meshc is built with
+ * the PC's compiler and links the PC's libpng and zlib (-lpng -lz).
+ *
+ * | In the glTF file | In the model file |
+ * | --- | --- |
+ * | A primitive | One PvklMesh; a primitive of triangles, lines or points with more than 65536 vertices becomes several |
+ * | Indices of 8, 16 or 32 bits | 16-bit indices |
+ * | The vertices of a primitive with indices | Written in the order the indices use them. A vertex is written again when the indices use the vertex far from the vertex's last copy, so the indices of each triangle, line or point lie within the run of vertices one VU1 batch of pvkCmdDrawIndexed() holds. The mesh can hold more vertices than the primitive |
+ * | A primitive of mode TRIANGLES with indices | Meshes of PVK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP that hold every triangle with an area once, with the triangle's winding. The strips of a mesh are one run of indices: two strips are joined by repeated indices, which form triangles without area that the GS draws no pixel for. VU1 runs the vertex shader once per index, and a strip takes about one index per triangle where a list takes three. A draw of part of a mesh starts at an even index of the mesh and 2 indices before the end of the part drawn before |
+ * | A material | One PvklMaterial with every property of the glTF 2.0 material; the material's extensions are left out |
+ * | A material's base color, metallic-roughness, normal, occlusion and emissive textures, PNGs | One texture each in the image format named; a PNG that several materials name is one texture. Image format PVK_FORMAT_T8 keeps up to 256 colors and PVK_FORMAT_T4 up to 16; a PNG with more is reduced to the 256 or 16 colors nearest to its own |
+ * | A PNG whose width or height is not a power of two from 8 to 1024 | The texture is widened to the next power of two, the added texels repeat the PNG's last column and row, and the texture coordinates of the meshes with that texture are scaled to the PNG's part. A PNG above 1024 is not converted |
+ * | A material whose PNGs fill different parts of their textures once widened | Not converted: the textures of a material are read with one texture coordinate |
+ * | A texture that reads TEXCOORD_1 or higher | Read with TEXCOORD_0; tools/meshc prints a warning |
+ * | A material with a normal texture on a primitive without TANGENT | Converted without PVKL_ATTRIBUTE_TANGENT; tools/meshc computes no tangents and prints a warning |
+ * | A skin of more than PVK_MAX_UNIFORM_BYTES / 64 joints | Not converted: the joint matrices of a skin go to VU1 in one uniform buffer |
+ * | A JPEG texture, a primitive of mode LINE_LOOP, compressed vertices | Not converted |
+ * | Other attributes, material extensions (KHR_materials_*, KHR_texture_transform), morph targets, cameras, lights | Left out |
+ *
+ * pvklLoadModel() reads the first part of the file into one block of EE
+ * RAM, the vertex attributes and indices straight into the two buffers,
+ * and each texture's texels and color table straight into staging buffers.
+ * For each texture the call creates the image and the color table in GS
+ * VRAM and the image view. The texels reach GS VRAM with
+ * pvklUploadModelTextures(). The application creates the pipelines, the
+ * samplers and the descriptor sets and records the draws.
+ *
+ * @param physicalDevice The physical device.
+ * @param device The device.
+ * @param path   File name with its device, see @ref paths.
+ * @param[out] model Filled in on success; zeroed on failure. Released with pvklFreeModel().
+ * @return PVK_SUCCESS; PVK_ERROR_INITIALIZATION_FAILED when the file cannot be
+ *         opened or read; PVK_ERROR_FORMAT_NOT_SUPPORTED when the file is not
+ *         a model file of PVKL_MODEL_VERSION or an offset in the file points
+ *         outside the file; PVK_ERROR_OUT_OF_HOST_MEMORY;
+ *         PVK_ERROR_OUT_OF_DEVICE_MEMORY when GS VRAM cannot hold the
+ *         textures; or PVK_ERROR_VALIDATION_FAILED for a NULL argument. The
+ *         reason is printed.
+ */
+PvkResult pvklLoadModel(PvkPhysicalDevice physicalDevice, PvkDevice device, const char *path, PvklModel *model);
+
+/**
+ * @brief Records the copy into GS VRAM of every texture of a model.
+ *
+ * For each texture, records into @p cmd a pvkCmdPipelineBarrier() to
+ * PVK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, a pvkCmdCopyBufferToImage() of the
+ * texels (and one of the color table), and a pvkCmdPipelineBarrier() to
+ * PVK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL. The application submits
+ * @p cmd; @p cmd must run on the GS before a draw samples a texture of the
+ * model.
+ *
+ * @param model A model read by pvklLoadModel(), before pvklFreeModelStaging().
+ * @param cmd A primary command buffer of the graphics queue family that is recording, outside pvkCmdBeginRendering() / pvkCmdEndRendering().
+ * @return PVK_SUCCESS, or PVK_ERROR_VALIDATION_FAILED for a NULL argument or a
+ *         model whose staging buffers are freed.
+ */
+PvkResult pvklUploadModelTextures(PvklModel *model, PvkCommandBuffer cmd);
+
+/**
+ * @brief Frees the staging buffers of a model's textures.
+ *
+ * The staging buffers hold the texels and color tables in EE RAM for the
+ * copies pvklUploadModelTextures() records. The submission that ran those
+ * copies must have finished (pvkWaitForFences()). A NULL @p model or one
+ * whose staging buffers are already freed is ignored.
+ */
+void pvklFreeModelStaging(PvklModel *model);
+
+/**
+ * @brief Destroys the buffers, images and image views of a model read by pvklLoadModel(), frees their memory and zeroes the structure.
+ *
+ * No submitted command buffer that draws the model may still be running.
+ * A NULL @p model or one already freed is ignored.
+ */
+void pvklFreeModel(PvklModel *model);
 
 /** @} */
 

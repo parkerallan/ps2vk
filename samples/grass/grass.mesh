@@ -10,7 +10,9 @@ layout(std430, set = 0, binding = 0) readonly buffer Field {
     vec4 blade[];
 } field;
 
-layout(push_constant) uniform Push {
+// The wind is written every frame into the uniform buffer: the draws read the
+// buffer when the command buffer is submitted. Set 1, binding 0.
+layout(set = 1, binding = 0) uniform Scene {
     mat4 viewProj;
     vec4 wind; // x: time; y: gust strength; z, w: the direction the wind blows in
 } pc;

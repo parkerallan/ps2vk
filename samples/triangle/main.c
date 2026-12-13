@@ -1,9 +1,10 @@
 /*
  * ps2vk triangle sample: clear the screen and draw one triangle whose
  * corners are red, green and blue, using only ps2vk calls. The triangle
- * circles the screen: its position is a translation in a mat4 push constant
- * set every frame, and the vertex shader multiplies each position by it.
- * The corners are drawn through an index buffer.
+ * circles the screen: its position is a translation in a mat4 in a uniform
+ * buffer written every frame, and the vertex shader multiplies each position
+ * by it. The corners are drawn through an index buffer. The draw is recorded
+ * once per swapchain image and the recording is submitted every frame.
  */
 #include <math.h>
 #include <stdio.h>
@@ -44,13 +45,17 @@ int main(void)
     PvkImage images[2];
     PvkImageView views[2];
     uint32_t imageCount = 2;
-    PvkBuffer vertexBuffer, indexBuffer;
-    PvkDeviceMemory vertexMemory, indexMemory;
+    PvkBuffer vertexBuffer, indexBuffer, blockBuffer;
+    PvkDeviceMemory vertexMemory, indexMemory, blockMemory;
     PvkShaderModule vs, fs;
+    PvkDescriptorSetLayout setLayout;
+    PvkDescriptorPool descriptorPool;
+    PvkDescriptorSet descriptorSet;
     PvkPipelineLayout layout;
     PvkPipeline pipeline;
     PvkCommandPool commandPool;
-    PvkCommandBuffer cmd;
+    PvkCommandBuffer cmds[2];
+    float *mvp;
     PvkFence fence;
     PvkSemaphore imageAvailable, renderDone;
     void *mapped;
@@ -120,10 +125,46 @@ int main(void)
         { .location = 0, .format = PVK_FORMAT_R32G32B32A32_SFLOAT, .offset = 0 },
         { .location = 1, .format = PVK_FORMAT_R32G32B32A32_SFLOAT, .offset = 16 },
     };
-    /* The vertex shader's push constant block: one mat4. */
-    PvkPushConstantRange pushRange = { .stageFlags = PVK_SHADER_STAGE_VERTEX, .offset = 0, .size = 64 };
-    PvkPipelineLayoutCreateInfo layoutInfo = { .pushConstantRangeCount = 1, .pushConstantRanges = &pushRange };
+
+    /* The vertex shader's uniform block: one mat4. The buffer stays mapped and is written every frame. */
+    PvkBufferCreateInfo blockInfo = { .size = 64 };
+    CHECK(pvkCreateBuffer(device, &blockInfo, &blockBuffer));
+    PvkMemoryRequirements blockBufferReq;
+    pvkGetBufferMemoryRequirements(device, blockBuffer, &blockBufferReq);
+    uint32_t blockBufferMemoryType;
+    CHECK(pvklFindMemoryType(physicalDevice, blockBufferReq.memoryTypeBits, PVK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                             &blockBufferMemoryType));
+    PvkMemoryAllocateInfo blockMemoryInfo = {
+        .allocationSize  = blockBufferReq.size,
+        .memoryTypeIndex = blockBufferMemoryType,
+    };
+    CHECK(pvkAllocateMemory(device, &blockMemoryInfo, &blockMemory));
+    CHECK(pvkBindBufferMemory(device, blockBuffer, blockMemory, 0));
+    CHECK(pvkMapMemory(device, blockMemory, 0, 64, &mapped));
+    mvp = mapped;
+    memset(mvp, 0, 64);
+
+    PvkDescriptorSetLayoutBinding blockBinding = {
+        .binding = 0, .descriptorType = PVK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        .descriptorCount = 1, .stageFlags = PVK_SHADER_STAGE_VERTEX,
+    };
+    PvkDescriptorSetLayoutCreateInfo setLayoutInfo = { .bindingCount = 1, .bindings = &blockBinding };
+    CHECK(pvkCreateDescriptorSetLayout(device, &setLayoutInfo, &setLayout));
+    PvkPipelineLayoutCreateInfo layoutInfo = { .setLayoutCount = 1, .setLayouts = &setLayout };
     CHECK(pvkCreatePipelineLayout(device, &layoutInfo, &layout));
+    PvkDescriptorPoolSize poolSize = { .type = PVK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 1 };
+    PvkDescriptorPoolCreateInfo poolInfo = { .maxSets = 1, .poolSizeCount = 1, .poolSizes = &poolSize };
+    CHECK(pvkCreateDescriptorPool(device, &poolInfo, &descriptorPool));
+    PvkDescriptorSetAllocateInfo setInfo = {
+        .descriptorPool = descriptorPool, .descriptorSetCount = 1, .setLayouts = &setLayout,
+    };
+    CHECK(pvkAllocateDescriptorSets(device, &setInfo, &descriptorSet));
+    PvkDescriptorBufferInfo blockDescriptor = { .buffer = blockBuffer, .offset = 0, .range = PVK_WHOLE_SIZE };
+    PvkWriteDescriptorSet write = {
+        .dstSet = descriptorSet, .dstBinding = 0,
+        .descriptorType = PVK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .bufferInfo = &blockDescriptor,
+    };
+    pvkUpdateDescriptorSets(device, 1, &write);
 
     PvkPipelineShaderStageCreateInfo stages[] = {
         { .stage = PVK_SHADER_STAGE_VERTEX,   .module = vs, .name = "main" },
@@ -148,13 +189,37 @@ int main(void)
     PvkCommandPoolCreateInfo commandPoolInfo = { .flags = 0 };
     CHECK(pvkCreateCommandPool(device, &commandPoolInfo, &commandPool));
     PvkCommandBufferAllocateInfo cmdInfo = {
-        .commandPool = commandPool, .level = PVK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1,
+        .commandPool = commandPool, .level = PVK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 2,
     };
-    CHECK(pvkAllocateCommandBuffers(device, &cmdInfo, &cmd));
+    CHECK(pvkAllocateCommandBuffers(device, &cmdInfo, cmds));
     CHECK(pvkCreateFence(device, NULL, &fence));
     CHECK(pvkCreateSemaphore(device, NULL, &imageAvailable));
     CHECK(pvkCreateSemaphore(device, NULL, &renderDone));
     PvkCommandBufferBeginInfo beginInfo = { .flags = 0 };
+
+    /* Recorded once: one command buffer per swapchain image, submitted every frame the image is acquired. */
+    for (uint32_t i = 0; i < imageCount; i++) {
+        PvkCommandBuffer cmd = cmds[i];
+        PvkRenderingInfo rendering = {
+            .renderArea = { 0, 0, WIDTH, HEIGHT },
+            .colorAttachment = {
+                .imageView  = views[i],
+                .loadOp     = PVK_ATTACHMENT_LOAD_OP_CLEAR,
+                .storeOp    = PVK_ATTACHMENT_STORE_OP_STORE,
+                .clearValue = { .color = { { 0.1f, 0.1f, 0.2f, 1.0f } } },
+            },
+        };
+
+        CHECK(pvkBeginCommandBuffer(cmd, &beginInfo));
+        pvkCmdBeginRendering(cmd, &rendering);
+        pvkCmdBindPipeline(cmd, PVK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        pvkCmdBindDescriptorSets(cmd, PVK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &descriptorSet, 0, NULL);
+        pvkCmdBindVertexBuffers(cmd, 0, 1, &vertexBuffer, &noOffset);
+        pvkCmdBindIndexBuffer(cmd, indexBuffer, 0, PVK_INDEX_TYPE_UINT16);
+        pvkCmdDrawIndexed(cmd, 3, 1, 0, 0, 0);
+        pvkCmdEndRendering(cmd);
+        CHECK(pvkEndCommandBuffer(cmd));
+    }
 
     printf("triangle: running\n");
 
@@ -162,45 +227,23 @@ int main(void)
         uint32_t imageIndex;
         /* One lap every 4 seconds at 60 Hz; the offset is the column-major mat4's last column. */
         float angle = (float)frame * (2.0f * 3.14159265f / 240.0f);
-        float mvp[16] = {
-            1.0f, 0.0f, 0.0f, 0.0f,
-            0.0f, 1.0f, 0.0f, 0.0f,
-            0.0f, 0.0f, 1.0f, 0.0f,
-            0.3f * cosf(angle), 0.3f * sinf(angle), 0.0f, 1.0f
-        };
 
-        /* The command buffer is re-recorded below, so the previous frame must be done with it. */
+        /* The draw reads the uniform buffer when it runs, so the previous frame must be done with it. */
         CHECK(pvkWaitForFences(device, 1, &fence));
         CHECK(pvkResetFences(device, 1, &fence));
+        memset(mvp, 0, 64);
+        mvp[0] = mvp[5] = mvp[10] = mvp[15] = 1.0f;
+        mvp[12] = 0.3f * cosf(angle);
+        mvp[13] = 0.3f * sinf(angle);
         /* imageAvailable is signaled when the image leaves the screen; the draw waits for it. */
         CHECK(pvkAcquireNextImage(device, swapchain, UINT64_MAX, imageAvailable, NULL, &imageIndex));
-
-        CHECK(pvkResetCommandPool(device, commandPool, 0));
-        CHECK(pvkBeginCommandBuffer(cmd, &beginInfo));
-        PvkRenderingInfo rendering = {
-            .renderArea = { 0, 0, WIDTH, HEIGHT },
-            .colorAttachment = {
-                .imageView  = views[imageIndex],
-                .loadOp     = PVK_ATTACHMENT_LOAD_OP_CLEAR,
-                .storeOp    = PVK_ATTACHMENT_STORE_OP_STORE,
-                .clearValue = { .color = { { 0.1f, 0.1f, 0.2f, 1.0f } } },
-            },
-        };
-        pvkCmdBeginRendering(cmd, &rendering);
-        pvkCmdBindPipeline(cmd, PVK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-        pvkCmdPushConstants(cmd, layout, PVK_SHADER_STAGE_VERTEX, 0, sizeof(mvp), mvp);
-        pvkCmdBindVertexBuffers(cmd, 0, 1, &vertexBuffer, &noOffset);
-        pvkCmdBindIndexBuffer(cmd, indexBuffer, 0, PVK_INDEX_TYPE_UINT16);
-        pvkCmdDrawIndexed(cmd, 3, 1, 0, 0, 0);
-        pvkCmdEndRendering(cmd);
-        CHECK(pvkEndCommandBuffer(cmd));
 
         /* The draw waits for the image and signals renderDone; the present waits for renderDone. */
         /* The chain waits whole, so the stage only documents what the wait protects: the color writes. */
         PvkPipelineStageFlags waitStage = PVK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
         PvkSubmitInfo submit = {
             .waitSemaphoreCount   = 1, .waitSemaphores   = &imageAvailable, .waitDstStageMask = &waitStage,
-            .commandBufferCount   = 1, .commandBuffers   = &cmd,
+            .commandBufferCount   = 1, .commandBuffers   = &cmds[imageIndex],
             .signalSemaphoreCount = 1, .signalSemaphores = &renderDone,
         };
         CHECK(pvkQueueSubmit(queue, 1, &submit, fence));

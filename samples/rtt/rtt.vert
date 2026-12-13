@@ -4,10 +4,12 @@ layout(location = 0) in vec4 inPos;
 layout(location = 1) in vec4 inColor;
 layout(location = 2) in vec4 inUV;
 
-// Set per draw with pvkCmdPushConstants: projection * view * model.
-layout(push_constant) uniform Push {
+// Written every frame into each cube's uniform buffer: projection * view *
+// model. The draw reads the buffer when the command buffer is submitted.
+// Set 1, binding 0: each pass binds its own cube's set.
+layout(set = 1, binding = 0) uniform Block {
     mat4 mvp;
-} pc;
+} block;
 
 layout(location = 0) out vec4 vColor;
 layout(location = 1) out vec2 vUV;
@@ -16,7 +18,7 @@ layout(location = 1) out vec2 vUV;
 // vColor, the outer cube's reads vUV.
 void main()
 {
-    gl_Position = pc.mvp * inPos;
+    gl_Position = block.mvp * inPos;
     vColor = inColor;
     vUV = inUV.xy;
 }

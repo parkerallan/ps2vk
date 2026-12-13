@@ -1,7 +1,7 @@
 name = builtin_componentwise.vert
 entryPoint = main
 stage = vertex
-codeWords = 264
+codeWords = 256
 convertWord = 80
 clamps =
 inputLocations = 0 1
@@ -81,54 +81,48 @@ builtin_componentwise_vert_fetch:
 builtin_componentwise_vert_Convert:
          NOP                                      b             builtin_componentwise_vert_body ; retargeted past the inputs that need nothing
          NOP                                      NOP                                      ; branch delay slot
-         itof0.xyzw    VF10,VF10                  loi           0x3f800000                 ; integers to floats; I = UNORM/SNORM scale
-         muli.xyzw     VF10,VF10,I                loi           0xbf800000                 ; scale; I = SNORM clamp
-         maxi.xyzw     VF10,VF10,I                NOP                                      ; clamp to -1
-         mul.xyzw      VF10,VF00,VF00             NOP                                      ; components the format lacks: 0, w = 1
-         itof0.xyzw    VF11,VF11                  loi           0x3f800000                 ; integers to floats; I = UNORM/SNORM scale
+         itof0.xyzw    VF10,VF10                  NOP                                      ; integers to floats
+         itof0.xyzw    VF11,VF11                  loi           0x3f800000                 ; integers to floats; I = the first input's UNORM/SNORM scale
+         muli.xyzw     VF10,VF10,I                loi           0x3f800000                 ; scale; I = the next input's scale
          muli.xyzw     VF11,VF11,I                loi           0xbf800000                 ; scale; I = SNORM clamp
+         maxi.xyzw     VF10,VF10,I                NOP                                      ; clamp to -1
          maxi.xyzw     VF11,VF11,I                NOP                                      ; clamp to -1
+         mul.xyzw      VF10,VF00,VF00             NOP                                      ; components the format lacks: 0, w = 1
          mul.xyzw      VF11,VF00,VF00             NOP                                      ; components the format lacks: 0, w = 1
 builtin_componentwise_vert_body:
-; shader body
-         max.xyzw      VF07,VF10,VF05             NOP                                      ; line 12: clamp()
+         max.xyzw      VF07,VF10,VF05             loi           0x4b400000                 ; line 12: clamp(); line 12: floor()
          mini.xyzw     VF07,VF07,VF06             NOP
-         NOP                                      loi           0x4b400000                 ; line 12: floor()
          addi.xyzw     VF08,VF07,I                NOP
+         abs.xyzw      VF07,VF10                  NOP                                      ; line 13: abs()
          subi.xyzw     VF08,VF08,I                NOP
+         mini.xyzw     VF09,VF07,VF11             loi           0x4b400000                 ; line 13: min(); line 13: ceil()
          abs.xyzw      VF07,VF10                  NOP                                      ; line 13: abs()
-         mini.xyzw     VF09,VF07,VF11             NOP                                      ; line 13: min()
-         abs.xyzw      VF07,VF10                  NOP                                      ; line 13: abs()
+         mulaw.xyzw    ACC,VF09,VF00w             NOP                                      ; line 13: mix()
          max.xyzw      VF18,VF07,VF11             NOP                                      ; line 13: max()
          addw.xyz      VF07,VF00,VF11w            NOP                                      ; line 13: OpCompositeConstruct (a vector constructor)
          mulw.w        VF07,VF00,VF11w            NOP
-         mulaw.xyzw    ACC,VF09,VF00w             NOP                                      ; line 13: mix()
          sub.xyzw      VF19,VF18,VF09             NOP
+         ftoi0.xyzw    VF09,VF11                  NOP                                      ; line 14: trunc()
          madd.xyzw     VF19,VF19,VF07             NOP
-         NOP                                      loi           0x4b400000                 ; line 13: ceil()
+         itof0.xyzw    VF09,VF09                  NOP
          subi.xyzw     VF07,VF19,I                NOP
          addi.xyzw     VF07,VF07,I                NOP
-         add.xyzw      VF07,VF08,VF07             NOP                                      ; line 13: OpFAdd (addition)
          NOP                                      loi           0x4b400000                 ; line 14: fract()
+         add.xyzw      VF07,VF08,VF07             NOP                                      ; line 13: OpFAdd (addition)
          addi.xyzw     VF08,VF10,I                NOP
+         NOP                                      move.xyzw     VF20,VF07                  ; gl_Position
          subi.xyzw     VF08,VF08,I                NOP
          sub.xyzw      VF08,VF10,VF08             NOP
-         ftoi0.xyzw    VF09,VF11                  NOP                                      ; line 14: trunc()
-         itof0.xyzw    VF09,VF09                  NOP
          sub.xyzw      VF08,VF08,VF09             NOP                                      ; line 14: OpFSub (subtraction)
-         NOP                                      move.xyzw     VF20,VF07                  ; gl_Position
          NOP                                      move.xyzw     VF21,VF08                  ; color output, location 0
 ; epilogue: perspective divide, viewport, GS formats, store
-         NOP                                      div           Q,VF00w,VF20w              ; Q = 1 / w
-         NOP                                      waitq
-         mulq.xyz      VF22,VF20,Q                NOP
-         mul.xyz       VF22,VF22,VF01             NOP                                      ; viewport scale
-         add.xyz       VF22,VF22,VF02             NOP                                      ; viewport offset
+         mul.xyz       VF22,VF20,VF01             div           Q,VF00w,VF20w              ; position * viewport scale; Q = 1 / w
+         mul.xyzw      VF24,VF21,VF03             NOP                                      ; color 0..1 to GS range
+         mulaw.xyz     ACC,VF02,VF00w             NOP                                      ; ACC = viewport offset
+         ftoi0.xyzw    VF24,VF24                  waitq
+         maddq.xyz     VF22,VF22,Q                sq            VF24,0(VI05)               ; position * scale / w + offset; RGBAQ
          ftoi4.xy      VF23,VF22                  NOP                                      ; x, y to 12.4 fixed point
          ftoi0.z       VF23,VF22                  NOP                                      ; z to integer depth
-         mul.xyzw      VF24,VF21,VF03             NOP                                      ; color 0..1 to GS range
-         ftoi0.xyzw    VF24,VF24                  NOP
-         NOP                                      sq            VF24,0(VI05)               ; RGBAQ
 ; culling: test the triangle this vertex completes
          sub.w         VF23,VF00,VF00             isubiu        VI11,VI11,1                ; ADC off; one vertex closer to a triangle
          NOP                                      ibeq          VI12,VI00,builtin_componentwise_vert_xyz ; no culling

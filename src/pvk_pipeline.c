@@ -839,16 +839,24 @@ static void vu_nop(uint32_t *pair)
     pair[1] = VU_UPPER_NOP;
 }
 
+/* NOPs a pair's upper instruction and keeps its I bit, so a `loi` in the pair still loads I. */
+static void vu_nop_upper(uint32_t *pair)
+{
+    pair[1] = VU_UPPER_NOP | (pair[1] & 0x80000000u);
+}
+
 /* Patches a copy of a vertex or evaluation shader's code for its input formats: the input loads
  * before the conversion block (see PvkShaderCode::vu1Convert) pointed at each input's qword of
- * the vertex or the instance, and the block patched: per input the pairs `itof0` + `loi` scale,
- * `muli` + `loi` -1, `maxi` and `mul.mask VFn,VF00,VF00` (0 and 1 for the components the format
- * lacks), each NOP'd when the format does not need it (a `loi` feeds the next pair), and the
- * branch skips the leading inputs that need nothing. */
+ * the vertex or the instance, and the block patched. The block is 4 rows of one pair per input:
+ * `itof0`, `muli`, `maxi` and `mul.mask VFn,VF00,VF00` (0 and 1 for the components the format
+ * lacks). The pair before an input's `muli` holds the input's scale in a `loi`, the last `muli`
+ * pair holds -1 for the `maxi` row. A step the format does not need is NOP'd, and the branch
+ * skips the first 3 rows when every input is float and the block when no input needs anything. */
 static PvkResult patch_inputs(uint32_t *code, const PvkShaderCode *vs, const VertexFormat *const *fmt,
                               const uint32_t *qword, const int *instance)
 {
-    uint32_t *blk, i, first = vs->inputCount, target;
+    uint32_t *blk, i, n = vs->inputCount, target;
+    int convert = 0, fill = 0;
 
     if (!vs->vu1Convert || vs->vu1Convert < vs->vu1CodeStart + 2 * vs->inputCount ||
         vs->vu1Convert + 2 * (2 + 4 * vs->inputCount) > vs->vu1CodeEnd) {
@@ -858,31 +866,31 @@ static PvkResult patch_inputs(uint32_t *code, const PvkShaderCode *vs, const Ver
     blk = code + (vs->vu1Convert - vs->vu1CodeStart);
     for (i = 0; i < vs->inputCount; i++) {
         uint32_t *load = blk - 2 * (vs->inputCount - i);
-        uint32_t *s = blk + 2 * (2 + 4 * i);
+        uint32_t *row = blk + 2 * (2 + i);
+        uint32_t *loi = blk + 2 * (2 + n + i - 1);
 
         load[0] = (load[0] & ~0xFFFFu) | ((instance[i] ? VU_INSTANCE_REG : VU_VERTEX_REG) << VU_LQ_BASE_SHIFT) | qword[i];
         const VertexFormat *f = fmt[i];
         uint32_t bits = f->bytes * 8 / f->components;
         float scale = f->conv == CONV_UNORM ? 1.0f / (float)((1u << bits) - 1)
                     : 1.0f / (float)((1u << (bits - 1)) - 1);
-        int needed = f->conv != CONV_FLOAT || f->components < 4;
 
         if (f->conv == CONV_FLOAT)
-            vu_nop(s);
+            vu_nop_upper(row);
         else
-            memcpy(&s[0], &scale, 4);
+            memcpy(&loi[0], &scale, 4);
         if (f->conv == CONV_FLOAT || f->conv == CONV_SCALED)
-            vu_nop(s + 2);
+            vu_nop_upper(row + 2 * n);
         if (f->conv != CONV_SNORM)
-            vu_nop(s + 4);
+            vu_nop_upper(row + 4 * n);
         if (f->components == 4)
-            vu_nop(s + 6);
+            vu_nop_upper(row + 6 * n);
         else
-            s[7] = (s[7] & ~(0xFu << VU_DEST_SHIFT)) | (((1u << (4 - f->components)) - 1) << VU_DEST_SHIFT);
-        if (needed && first == vs->inputCount)
-            first = i;
+            row[6 * n + 1] = (row[6 * n + 1] & ~(0xFu << VU_DEST_SHIFT)) | (((1u << (4 - f->components)) - 1) << VU_DEST_SHIFT);
+        convert |= f->conv != CONV_FLOAT;
+        fill    |= f->components < 4;
     }
-    target = 2 + 4 * first;
+    target = convert ? 2 : fill ? 2 + 3 * n : 2 + 4 * n;
     blk[0] = VU_LOWER_B | ((target - 1) & 0x7FF);
     return PVK_SUCCESS;
 }

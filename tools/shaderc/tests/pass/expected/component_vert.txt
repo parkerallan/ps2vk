@@ -1,7 +1,7 @@
 name = component.vert
 entryPoint = main
 stage = vertex
-codeWords = 200
+codeWords = 192
 convertWord = 70
 clamps =
 inputLocations = 0
@@ -75,26 +75,21 @@ component_vert_fetch:
 component_vert_Convert:
          NOP                                      b             component_vert_body        ; retargeted past the inputs that need nothing
          NOP                                      NOP                                      ; branch delay slot
-         itof0.xyzw    VF10,VF10                  loi           0x3f800000                 ; integers to floats; I = UNORM/SNORM scale
+         itof0.xyzw    VF10,VF10                  loi           0x3f800000                 ; integers to floats; I = the first input's UNORM/SNORM scale
          muli.xyzw     VF10,VF10,I                loi           0xbf800000                 ; scale; I = SNORM clamp
          maxi.xyzw     VF10,VF10,I                NOP                                      ; clamp to -1
          mul.xyzw      VF10,VF00,VF00             NOP                                      ; components the format lacks: 0, w = 1
 component_vert_body:
-; shader body
-         mulw.xyzw     VF05,VF10,VF10w            NOP                                      ; line 8: OpVectorTimesScalar (vector * scalar)
+         mulw.xyzw     VF05,VF10,VF10w            move.xyzw     VF21,VF00                  ; line 8: OpVectorTimesScalar (vector * scalar); no color output: black
          NOP                                      move.xyzw     VF20,VF05                  ; gl_Position
-         NOP                                      move.xyzw     VF21,VF00                  ; no color output: black
 ; epilogue: perspective divide, viewport, GS formats, store
-         NOP                                      div           Q,VF00w,VF20w              ; Q = 1 / w
-         NOP                                      waitq
-         mulq.xyz      VF22,VF20,Q                NOP
-         mul.xyz       VF22,VF22,VF01             NOP                                      ; viewport scale
-         add.xyz       VF22,VF22,VF02             NOP                                      ; viewport offset
+         mul.xyz       VF22,VF20,VF01             div           Q,VF00w,VF20w              ; position * viewport scale; Q = 1 / w
+         mul.xyzw      VF24,VF21,VF03             NOP                                      ; color 0..1 to GS range
+         mulaw.xyz     ACC,VF02,VF00w             NOP                                      ; ACC = viewport offset
+         ftoi0.xyzw    VF24,VF24                  waitq
+         maddq.xyz     VF22,VF22,Q                sq            VF24,0(VI05)               ; position * scale / w + offset; RGBAQ
          ftoi4.xy      VF23,VF22                  NOP                                      ; x, y to 12.4 fixed point
          ftoi0.z       VF23,VF22                  NOP                                      ; z to integer depth
-         mul.xyzw      VF24,VF21,VF03             NOP                                      ; color 0..1 to GS range
-         ftoi0.xyzw    VF24,VF24                  NOP
-         NOP                                      sq            VF24,0(VI05)               ; RGBAQ
 ; culling: test the triangle this vertex completes
          sub.w         VF23,VF00,VF00             isubiu        VI11,VI11,1                ; ADC off; one vertex closer to a triangle
          NOP                                      ibeq          VI12,VI00,component_vert_xyz ; no culling
