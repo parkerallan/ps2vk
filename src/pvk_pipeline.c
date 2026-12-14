@@ -205,6 +205,7 @@ static int blend_factor(PvkBlendFactor f, int *k0, int *k1, int *src)
 static PvkResult setup_cull(PvkPipeline p, const PvkGraphicsPipelineCreateInfo *info)
 {
     const PvkPipelineRasterizationStateCreateInfo *rs = &info->rasterization;
+    int winding;
     uint32_t *ctx = (uint32_t *)&p->context[PVK_VU1_CTX_CULL * 4];
     int triangles = info->topology == PVK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST ||
                     info->topology == PVK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
@@ -222,9 +223,10 @@ static PvkResult setup_cull(PvkPipeline p, const PvkGraphicsPipelineCreateInfo *
         p->cullSign = (rs->cullMode == PVK_CULL_MODE_BACK_BIT) == (rs->frontFace == PVK_FRONT_FACE_COUNTER_CLOCKWISE)
                     ? -1.0f : 1.0f;
 
+    winding = p->cullSign != 0.0f;
     memcpy(&ctx[0], &flip, sizeof(flip));
-    ctx[1] = p->fan ? 1 : 0;
-    ctx[2] = p->cullSign != 0.0f ? p->primStep : 0;
+    ctx[1] = (p->fan ? 1 : 0) | (p->depthClip && winding ? 0x20 : 0);
+    ctx[2] = winding || p->depthClip ? p->primStep : 0;
     ctx[3] = 0x8000;
     return PVK_SUCCESS;
 }
@@ -398,6 +400,17 @@ static PvkResult setup_lines(PvkPipeline p, PvkDevice device, const PvkGraphicsP
     }
 }
 
+/* Depth clip keeps |x| * factor <= w: scale / the pixels from the viewport's center to the nearer end of
+ * the GS's 0..4095 coordinates. */
+static float guard_band(float scale, float center)
+{
+    float room = center < 4095.0f - center ? center : 4095.0f - center;
+
+    if (scale < 0.0f)
+        scale = -scale;
+    return room > 0.0f ? scale / room : 1.0e9f;
+}
+
 void pvk_viewport_context(const PvkViewport *vp, PvkFormat depthFormat, float *ctx)
 {
     float depthMax = pvk_depth_max(depthFormat);
@@ -411,6 +424,10 @@ void pvk_viewport_context(const PvkViewport *vp, PvkFormat depthFormat, float *c
     ctx[PVK_VU1_CTX_VIEWPORT_OFFSET * 4 + 0] = PVK_GS_ORIGIN + vp->x + vp->width * 0.5f;
     ctx[PVK_VU1_CTX_VIEWPORT_OFFSET * 4 + 1] = PVK_GS_ORIGIN + vp->y + vp->height * 0.5f;
     ctx[PVK_VU1_CTX_VIEWPORT_OFFSET * 4 + 2] = depthMax * (1.0f - vp->minDepth);
+    ctx[PVK_VU1_CTX_VIEWPORT_SCALE * 4 + 3]  = guard_band(ctx[PVK_VU1_CTX_VIEWPORT_SCALE * 4 + 0],
+                                                          ctx[PVK_VU1_CTX_VIEWPORT_OFFSET * 4 + 0]);
+    ctx[PVK_VU1_CTX_VIEWPORT_OFFSET * 4 + 3] = guard_band(ctx[PVK_VU1_CTX_VIEWPORT_SCALE * 4 + 1],
+                                                          ctx[PVK_VU1_CTX_VIEWPORT_OFFSET * 4 + 1]);
 }
 
 static PvkResult validate_shaders(const PvkShaderCode *vs, const PvkShaderCode *fs)
@@ -976,6 +993,42 @@ static PvkResult tess_check(const PvkShaderCode *vs, const PvkShaderCode *tcs, c
     return PVK_SUCCESS;
 }
 
+/* depthClipEnable: the culling code's first pair branches to the shader's depth clip code. */
+static void clip_code(uint32_t *code, const PvkShaderCode *c)
+{
+    uint32_t *e = code + c->vu1CullWord;
+
+    e[0] = VU_LOWER_B | ((c->vu1ClipWord / 2 - (c->vu1CullWord / 2 + 1)) & 0x7FF);
+    e[1] = VU_UPPER_NOP;
+    vu_nop(e + 2);
+}
+
+/* Reads PvkPipelineRasterizationDepthClipStateCreateInfo from the rasterization chain. */
+static PvkResult setup_clip(PvkPipeline p, PvkDevice device, const PvkGraphicsPipelineCreateInfo *info)
+{
+    const struct PvkBaseStructure *s;
+    int triangles = info->topology == PVK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST ||
+                    info->topology == PVK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
+                    info->topology == PVK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN;
+    int on = 0;
+
+    for (s = info->rasterization.pNext; s; s = s->pNext)
+        if (s->sType == PVK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO)
+            on = ((const PvkPipelineRasterizationDepthClipStateCreateInfo *)s)->depthClipEnable != 0;
+    if (!on)
+        return PVK_SUCCESS;
+    if (!device->depthClipEnable) {
+        pvk_error("pipeline: depthClipEnable needs the depthClipEnable feature\n");
+        return PVK_ERROR_VALIDATION_FAILED;
+    }
+    if (p->mesh) {
+        pvk_error("pipeline: depthClipEnable is not supported with a mesh shader\n");
+        return PVK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    p->depthClip = triangles;
+    return PVK_SUCCESS;
+}
+
 /* A tessellation pipeline's program: the vertex shader's code, patched to hand every control
  * point to the control shader's behind it and to kick nothing, then the evaluation shader's. */
 static PvkResult tess_code(PvkPipeline p, int robust, const PvkSpecializationInfo *tcsSpec,
@@ -1438,6 +1491,8 @@ PvkResult pvkCreateGraphicsPipeline(PvkDevice device, PvkPipelineCache cache, co
     p->patchControlPoints = patchControlPoints;
     p->outputEnd    = PVK_VU1_MEMORY_QWORDS;
     res = validate_layout(p, info);
+    if (res == PVK_SUCCESS)
+        res = setup_clip(p, device, info);
     if (res == PVK_SUCCESS && p->mesh) {
         size_t taskWords = ts ? (size_t)(ts->vu1CodeEnd - ts->vu1CodeStart) : 0;
 
@@ -1455,6 +1510,10 @@ PvkResult pvkCreateGraphicsPipeline(PvkDevice device, PvkPipelineCache cache, co
             res = specialize(p, vs, vsSpec, 0);
         if (res == PVK_SUCCESS && p->tess)
             res = tess_code(p, device->features.robustBufferAccess != 0, tcsSpec, tesSpec);
+        if (res == PVK_SUCCESS && p->depthClip)
+            clip_code(p->program->code + (p->tess ? (size_t)(vs->vu1CodeEnd - vs->vu1CodeStart) +
+                                                    (size_t)(tcs->vu1CodeEnd - tcs->vu1CodeStart) : 0),
+                      p->tess ? tes : vs);
     }
     if (res != PVK_SUCCESS) {
         pvkDestroyPipeline(device, p, NULL);

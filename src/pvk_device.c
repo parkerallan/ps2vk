@@ -165,6 +165,8 @@ void pvkGetPhysicalDeviceFeatures2(PvkPhysicalDevice physicalDevice, PvkPhysical
             *f = supported_line_features;
             f->sType = PVK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES;
             f->pNext = next;
+        } else if (s->sType == PVK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES) {
+            ((PvkPhysicalDeviceDepthClipEnableFeatures *)s)->depthClipEnable = 1;
         } else if (s->sType == PVK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT) {
             PvkPhysicalDeviceMeshShaderFeaturesEXT *f = (PvkPhysicalDeviceMeshShaderFeaturesEXT *)s;
             void *next = f->pNext;
@@ -243,6 +245,7 @@ PvkResult pvkCreateDevice(PvkPhysicalDevice physicalDevice, const PvkDeviceCreat
     const PvkPhysicalDeviceFeatures *enabled;
     const PvkPhysicalDeviceLineRasterizationFeatures *lines = NULL;
     const PvkPhysicalDeviceMeshShaderFeaturesEXT *mesh = NULL;
+    const PvkPhysicalDeviceDepthClipEnableFeatures *clip = NULL;
     const struct PvkBaseStructure *s;
     uint32_t i;
 
@@ -262,6 +265,8 @@ PvkResult pvkCreateDevice(PvkPhysicalDevice physicalDevice, const PvkDeviceCreat
             enabled = &((const PvkPhysicalDeviceFeatures2 *)s)->features;
         } else if (s->sType == PVK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES) {
             lines = (const PvkPhysicalDeviceLineRasterizationFeatures *)s;
+        } else if (s->sType == PVK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES) {
+            clip = (const PvkPhysicalDeviceDepthClipEnableFeatures *)s;
         } else if (s->sType == PVK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT) {
             mesh = (const PvkPhysicalDeviceMeshShaderFeaturesEXT *)s;
         }
@@ -335,6 +340,8 @@ PvkResult pvkCreateDevice(PvkPhysicalDevice physicalDevice, const PvkDeviceCreat
         dev->features = *enabled;
     if (lines)
         dev->lineFeatures = *lines;
+    if (clip)
+        dev->depthClipEnable = clip->depthClipEnable != 0;
     if (mesh)
         dev->meshFeatures = *mesh;
     /* Reset the GIF: the BIOS (OSDSYS) leaves it busy, which stalls the first

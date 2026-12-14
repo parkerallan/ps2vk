@@ -83,6 +83,8 @@ static const char *check_pvs(const PvkPvsHeader *h, size_t codeSize)
     if ((h->stage == PVK_SHADER_STAGE_VERTEX &&
          (h->epilogueWord + 8 > h->codeWords || h->epilogueWord < 2 || h->nextWord >= h->codeWords ||
           h->kickWord >= h->codeWords)) ||
+        ((h->stage == PVK_SHADER_STAGE_VERTEX || h->stage == PVK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT) &&
+         (h->cullWord + 4 > h->codeWords || h->clipWord >= h->codeWords)) ||
         (h->stage == PVK_SHADER_STAGE_TESSELLATION_CONTROL_BIT &&
          (!h->tessOutputVertices || h->tessOutputVertices > PVK_MAX_TESSELLATION_PATCH_SIZE ||
           h->tessBaseAddress > PVK_VU1_TESS_CPIN || h->tessBaseAddress < PVK_VU1_INPUT_ADDR + PVK_VU1_INPUT_HEADER)) ||
@@ -213,6 +215,8 @@ PvkResult pvkCreateShaderModule(PvkDevice device, const PvkShaderModuleCreateInf
     sc.vu1EpilogueWord        = h->epilogueWord;
     sc.vu1NextWord            = h->nextWord;
     sc.vu1KickWord            = h->kickWord;
+    sc.vu1CullWord            = h->cullWord;
+    sc.vu1ClipWord            = h->clipWord;
     sc.tessOutputVertices     = h->tessOutputVertices;
     sc.tessBaseAddress        = h->tessBaseAddress;
     sc.tessInputs             = h->tessInputs;

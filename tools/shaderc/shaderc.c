@@ -324,6 +324,7 @@ static int g_header = -1;            /* first of a mesh or task program's 8 head
 static int g_synBase[9];             /* VU1 address of each SYN_ block */
 static int g_pairs = 0;              /* instruction pairs written so far */
 static int g_epilogue, g_next, g_kick; /* vertex: pairs a tessellation pipeline patches */
+static int g_cull, g_clip;             /* vertex: the culling code's first pair and the depth clip code's */
 static int g_ctxQwords = 0;          /* qwords an invocation keeps at a barrier(): where it goes on, and its registers */
 static const char *g_sym = "";       /* symbol prefix of the microcode being written */
 static int g_clamps = 0;             /* run-time index clamps labelled so far */
@@ -4164,6 +4165,7 @@ static void emit_cull(FILE *f, const char *sym)
 {
     char buf[64];
 
+    g_cull = g_pairs;
     fprintf(f, "; culling: test the triangle this vertex completes\n");
     vu(f, "sub.w         VF23,VF00,VF00", "isubiu        VI11,VI11,1", "ADC off; one vertex closer to a triangle");
     snprintf(buf, sizeof(buf), "ibeq          VI12,VI00,%s_xyz", sym);
@@ -4210,6 +4212,83 @@ static void emit_cull(FILE *f, const char *sym)
     fprintf(f, "%s_p1:\n", sym);
     vu(f, "NOP", "move.xy       VF26,VF22", "P1 <- this vertex");
     fprintf(f, "%s_xyz:\n", sym);
+}
+
+/* Depth clip: what a pipeline with depthClipEnable runs in place of the culling code. A vertex's margin
+ * (VF22 z, kept with the previous two in VF25, VF26) is negative outside 0 <= z <= w or the GS's
+ * coordinates; a triangle with one gets ADC, and so does one culled by its winding. */
+static void emit_clip(FILE *f, const char *sym)
+{
+    char buf[64];
+
+    g_clip = g_pairs;
+    fprintf(f, "%s_clip:\n", sym);
+    fprintf(f, "; depth clip: a pipeline with depthClipEnable branches here from the culling code's first pair\n");
+    vu(f, "sub.w         VF23,VF00,VF00", "isubiu        VI11,VI11,1", "ADC off; one vertex closer to a triangle");
+    vu(f, "abs.xy        VF21,VF20", "NOP", "|x|, |y| of gl_Position");
+    vu(f, "addaw.xy      ACC,VF00,VF20w", "NOP", "ACC = w");
+    vu(f, "msubw.x       VF24,VF21,VF01w", "NOP", "w - |x| * guard band factor");
+    vu(f, "msubw.y       VF24,VF21,VF02w", "NOP", "w - |y| * guard band factor");
+    vu(f, "subz.w        VF24,VF20,VF20z", "NOP", "w - z");
+    vu(f, "miniy.x       VF24,VF24,VF24y", "NOP", NULL);
+    vu(f, "miniw.x       VF24,VF24,VF24w", "NOP", NULL);
+    snprintf(buf, sizeof(buf), "ibne          VI11,VI00,%s_cshift", sym);
+    vu(f, "minix.z       VF22,VF20,VF24x", buf, "the vertex's margin, with z; triangle not complete yet");
+    snprintf(buf, sizeof(buf), "ilw.y         VI08,%d(VI00)", PVK_VU1_CONTEXT_ADDR + PVK_VU1_CTX_CULL);
+    vu(f, "NOP", buf, "delay slot: 1 for a fan, 0x20 to cull by winding");
+    vu(f, "sub.xy        VF20,VF26,VF25", "iadd          VI11,VI12,VI00", "P1 - P0; vertices to the next triangle");
+    snprintf(buf, sizeof(buf), "lq            VF24,%d(VI01)", PVK_VU1_INPUT_COUNT);
+    vu(f, "sub.xy        VF21,VF22,VF25", buf, "P2 - P0; batch header, z = winding sign");
+    vu(f, "opmula.xyz    ACC,VF20,VF21", "NOP", NULL);
+    vu(f, "opmsub.xyz    VF20,VF21,VF20", "NOP", "z = signed area");
+    snprintf(buf, sizeof(buf), "lq            VF21,%d(VI00)", PVK_VU1_CONTEXT_ADDR + PVK_VU1_CTX_CULL);
+    vu(f, "mul.z         VF20,VF20,VF24", buf, "area * sign, negative = cull; cull context");
+    vu(f, "NOP", "iaddiu        VI13,VI00,0x20", "MAC flags land 4 cycles later; z negative flag");
+    vu(f, "NOP", "iand          VI13,VI13,VI08", "0 unless the pipeline culls by winding");
+    vu(f, "NOP", "NOP", NULL);
+    vu(f, "NOP", "NOP", NULL);
+    vu(f, "mulx.z        VF24,VF24,VF21", "fmand         VI13,VI13", "next triangle's sign; sign flag of z");
+    snprintf(buf, sizeof(buf), "sq            VF24,%d(VI01)", PVK_VU1_INPUT_COUNT);
+    vu(f, "NOP", buf, NULL);
+    vu(f, "mini.z        VF21,VF25,VF26", "iaddiu        VI08,VI00,0x20", "the smaller margin of P0 and P1");
+    vu(f, "mini.z        VF21,VF21,VF22", "NOP", "and of this vertex: negative = a vertex outside");
+    vu(f, "add.z         VF21,VF21,VF00", "NOP", "MINI sets no flags: + 0 does");
+    vu(f, "NOP", "NOP", NULL);
+    vu(f, "NOP", "NOP", NULL);
+    vu(f, "NOP", "NOP", NULL);
+    vu(f, "NOP", "NOP", NULL);
+    vu(f, "NOP", "fmand         VI08,VI08", "sign flag of z");
+    vu(f, "NOP", "iadd          VI13,VI13,VI08", "culled or outside");
+    vu(f, "NOP", "NOP", "the branch reads VI after one instruction");
+    snprintf(buf, sizeof(buf), "ibeq          VI13,VI00,%s_cshift", sym);
+    vu(f, "NOP", buf, "inside and front facing: draw");
+    snprintf(buf, sizeof(buf), "ilw.w         VI13,%d(VI00)", PVK_VU1_CONTEXT_ADDR + PVK_VU1_CTX_CULL);
+    vu(f, "NOP", buf, "delay slot: ADC bit");
+    vu(f, "NOP", "NOP", NULL);
+    vu(f, "NOP", "mfir.w        VF23,VI13", "ADC on: the GS keeps the vertex but draws nothing");
+    fprintf(f, "%s_cshift:\n", sym);
+    snprintf(buf, sizeof(buf), "ilw.y         VI08,%d(VI00)", PVK_VU1_CONTEXT_ADDR + PVK_VU1_CTX_CULL);
+    vu(f, "NOP", buf, NULL);
+    vu(f, "NOP", "iaddiu        VI13,VI00,1", NULL);
+    vu(f, "NOP", "iand          VI08,VI08,VI13", "1 for a fan");
+    vu(f, "NOP", "isubiu        VI13,VI11,2", "0 at the batch's first vertex");
+    snprintf(buf, sizeof(buf), "ibeq          VI08,VI00,%s_cp0", sym);
+    vu(f, "NOP", buf, "not a fan: P0 <- P1");
+    vu(f, "NOP", "NOP", "branch delay slot");
+    snprintf(buf, sizeof(buf), "ibne          VI13,VI00,%s_cp1", sym);
+    vu(f, "NOP", buf, "a fan's P0 stays its hub");
+    vu(f, "NOP", "NOP", "branch delay slot");
+    vu(f, "NOP", "move.xyz      VF25,VF22", "the hub, with its margin");
+    snprintf(buf, sizeof(buf), "b             %s_cp1", sym);
+    vu(f, "NOP", buf, NULL);
+    vu(f, "NOP", "NOP", "branch delay slot");
+    fprintf(f, "%s_cp0:\n", sym);
+    vu(f, "NOP", "move.xyz      VF25,VF26", NULL);
+    fprintf(f, "%s_cp1:\n", sym);
+    vu(f, "NOP", "move.xyz      VF26,VF22", "P1 <- this vertex");
+    snprintf(buf, sizeof(buf), "b             %s_xyz", sym);
+    vu(f, "NOP", buf, "back to the XYZ2 store");
+    vu(f, "NOP", "NOP", "branch delay slot");
 }
 
 /*
@@ -6458,6 +6537,8 @@ static void emit_vertex(const Shader *sh, const IdInfo *ids, const char *base, c
         emit_compute_tail(f, sh, sym);
     }
     vu(f, "NOP", "NOP", NULL);
+    if (!compute)
+        emit_clip(f, sym);
     fprintf(f, "\t\t.align 4\n%s_CodeEnd:\n", sym);
     for (i = 0; i < g_clamps; i++)
         fprintf(f, "\t\t.global\t%s_Clamp%d\n", sym, i);
@@ -6473,6 +6554,8 @@ static void emit_vertex(const Shader *sh, const IdInfo *ids, const char *base, c
         g_epilogue -= saved;
         g_next     -= saved;
         g_kick     -= saved;
+        g_cull     -= saved;
+        g_clip     -= saved;
     }
 
     {
@@ -6555,6 +6638,8 @@ static void emit_vertex(const Shader *sh, const IdInfo *ids, const char *base, c
             h.epilogueWord = (uint32_t)g_epilogue * 2;
             h.nextWord     = (uint32_t)g_next * 2;
             h.kickWord     = (uint32_t)g_kick * 2;
+            h.cullWord     = (uint32_t)g_cull * 2;
+            h.clipWord     = (uint32_t)g_clip * 2;
         }
         if (sh->execModel == ExecTessEval) {
             h.tessDomain    = (uint32_t)sh->tessDomain;

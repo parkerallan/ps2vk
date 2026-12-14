@@ -1,4 +1,5 @@
 /* ps2vk helper functions (pvkl): the steps most applications repeat, built on the pvk functions. */
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -572,9 +573,9 @@ static PvkResult model_buffer(PvkPhysicalDevice physicalDevice, PvkDevice device
 
 /* An image in GS VRAM. */
 static PvkResult model_image(PvkPhysicalDevice physicalDevice, PvkDevice device, uint32_t width, uint32_t height, PvkFormat format,
-                             PvkImage *image, PvkDeviceMemory *memory)
+                             uint32_t mipLevels, PvkImage *image, PvkDeviceMemory *memory)
 {
-    PvkImageCreateInfo info = { .width = width, .height = height, .format = format };
+    PvkImageCreateInfo info = { .width = width, .height = height, .format = format, .mipLevels = mipLevels };
     PvkMemoryAllocateInfo allocInfo = { 0 };
     PvkMemoryRequirements req;
     PvkResult res;
@@ -589,6 +590,69 @@ static PvkResult model_image(PvkPhysicalDevice physicalDevice, PvkDevice device,
     if ((res = pvkAllocateMemory(device, &allocInfo, memory)) != PVK_SUCCESS)
         return res;
     return pvkBindImageMemory(device, *image, *memory, 0);
+}
+
+/* Color table c's alpha. Base color of an opaque material: 1 - the metal's red, green or blue.
+ * Metal color of a MASK or BLEND material: the metal color's red, green or blue. */
+static PvkResult model_mirror_tables(PvkPhysicalDevice physicalDevice, PvklModel *model, uint32_t index)
+{
+    PvklTexture *t = &model->textures[index];
+    const PvklMaterial *material = NULL;
+    PvkBufferCreateInfo info = { .size = t->colorTableEntries * 4 };
+    PvkMemoryAllocateInfo allocInfo = { 0 };
+    PvkMemoryRequirements req;
+    PvkResult res;
+    void *colorsMapped, *tableMapped;
+    uint32_t i, c;
+
+    for (i = 0; i < model->materialCount && !material; i++) {
+        const PvklMaterial *m = &model->materials[i];
+
+        if ((m->alphaMode == PVKL_ALPHA_MODE_OPAQUE ? m->baseColorTexture : m->occlusionTexture) == index)
+            material = m;
+    }
+    if (!material || !t->colorTable || t->colorTableFormat != PVK_FORMAT_CT32)
+        return PVK_SUCCESS;
+    if ((res = pvkMapMemory(model->device, t->colorTableStagingMemory, 0, info.size, &colorsMapped)) != PVK_SUCCESS)
+        return res;
+    for (c = 0; c < 3 && res == PVK_SUCCESS; c++) {
+        const uint32_t *colors = colorsMapped;
+        uint32_t *table;
+
+        if ((res = model_image(physicalDevice, model->device, t->colorTableEntries, 1, PVK_FORMAT_CT32, 1, &t->mirrorTables[c],
+                               &t->mirrorTableMemory[c])) != PVK_SUCCESS ||
+            (res = pvkCreateBuffer(model->device, &info, &t->mirrorTableStaging[c])) != PVK_SUCCESS)
+            break;
+        pvkGetBufferMemoryRequirements(model->device, t->mirrorTableStaging[c], &req);
+        allocInfo.allocationSize = req.size;
+        if ((res = pvklFindMemoryType(physicalDevice, req.memoryTypeBits, PVK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                                      &allocInfo.memoryTypeIndex)) != PVK_SUCCESS ||
+            (res = pvkAllocateMemory(model->device, &allocInfo, &t->mirrorTableStagingMemory[c])) != PVK_SUCCESS ||
+            (res = pvkBindBufferMemory(model->device, t->mirrorTableStaging[c], t->mirrorTableStagingMemory[c], 0)) != PVK_SUCCESS ||
+            (res = pvkMapMemory(model->device, t->mirrorTableStagingMemory[c], 0, info.size, &tableMapped)) != PVK_SUCCESS)
+            break;
+        table = tableMapped;
+        for (i = 0; i < t->colorTableEntries; i++) {
+            /* The color's alpha is the diffuse share, 0x80 for 1. */
+            uint32_t alpha = colors[i] >> 24;
+            float share = alpha >= 128 ? 0.0f : 1.0f - (float)alpha / 128.0f;
+            float metal = (float)((colors[i] >> (8 * c)) & 255) / 255.0f * material->baseColorFactor[c] * share;
+
+            /* The metal color: its alpha is 0 where a MASK material is cut away; BLEND takes baseColorFactor's alpha. */
+            if (material->alphaMode != PVKL_ALPHA_MODE_OPAQUE)
+                metal = (float)((colors[i] >> (8 * c)) & 255) / 255.0f * material->baseColorFactor[c] *
+                        (material->alphaMode == PVKL_ALPHA_MODE_MASK ? (alpha >= 128 ? 1.0f : (float)alpha / 128.0f)
+                                                                     : material->baseColorFactor[3]);
+            if (metal > 1.0f)
+                metal = 1.0f;
+            if (material->alphaMode != PVKL_ALPHA_MODE_OPAQUE)
+                metal = 1.0f - metal;
+            table[i] = 0x00FFFFFFu | (uint32_t)((1.0f - metal) * 128.0f + 0.5f) << 24;
+        }
+        pvkUnmapMemory(model->device, t->mirrorTableStagingMemory[c]);
+    }
+    pvkUnmapMemory(model->device, t->colorTableStagingMemory);
+    return res;
 }
 
 PvkResult pvklLoadModel(PvkPhysicalDevice physicalDevice, PvkDevice device, const char *path, PvklModel *model)
@@ -676,17 +740,18 @@ PvkResult pvklLoadModel(PvkPhysicalDevice physicalDevice, PvkDevice device, cons
         t->format            = r->format;
         t->colorTableFormat  = r->colorTableFormat;
         t->colorTableEntries = r->colorTableEntries;
-        if ((res = model_image(physicalDevice, device, r->width, r->height, r->format, &t->image, &t->memory)) != PVK_SUCCESS ||
+        if ((res = model_image(physicalDevice, device, r->width, r->height, r->format, 1, &t->image, &t->memory)) != PVK_SUCCESS ||
             (res = model_buffer(physicalDevice, device, f, r->texelOffset, r->texelSize, &t->staging, &t->stagingMemory)) != PVK_SUCCESS)
             goto failed_part;
         if (r->colorTableEntries &&
-            ((res = model_image(physicalDevice, device, r->colorTableEntries, 1, r->colorTableFormat, &t->colorTable,
+            ((res = model_image(physicalDevice, device, r->colorTableEntries, 1, r->colorTableFormat, 1, &t->colorTable,
                                 &t->colorTableMemory)) != PVK_SUCCESS ||
              (res = model_buffer(physicalDevice, device, f, r->colorTableOffset, r->colorTableSize, &t->colorTableStaging,
                                  &t->colorTableStagingMemory)) != PVK_SUCCESS))
             goto failed_part;
         viewInfo.image = t->image;
-        if ((res = pvkCreateImageView(device, &viewInfo, &t->view)) != PVK_SUCCESS)
+        if ((res = pvkCreateImageView(device, &viewInfo, &t->view)) != PVK_SUCCESS ||
+            (res = model_mirror_tables(physicalDevice, model, i)) != PVK_SUCCESS)
             goto failed_part;
     }
     fclose(f);
@@ -698,6 +763,18 @@ fail:
     fclose(f);
     pvklFreeModel(model);
     return res;
+}
+
+uint32_t pvklFindMaterial(const PvklModel *model, const char *name)
+{
+    uint32_t i;
+
+    if (!model || !name)
+        return PVKL_NONE;
+    for (i = 0; i < model->materialCount; i++)
+        if (!strncmp(model->materials[i].name, name, PVKL_MAX_NAME - 1))
+            return i;
+    return PVKL_NONE;
 }
 
 PvkResult pvklUploadModelTextures(PvklModel *model, PvkCommandBuffer cmd)
@@ -749,13 +826,30 @@ PvkResult pvklUploadModelTextures(PvklModel *model, PvkCommandBuffer cmd)
         }
         pvkCmdPipelineBarrier(cmd, PVK_PIPELINE_STAGE_TRANSFER_BIT, PVK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL,
                               images, barriers);
+        for (k = 0; k < 3 && t->mirrorTables[k]; k++) {
+            barriers[0].srcAccessMask = 0;
+            barriers[0].dstAccessMask = PVK_ACCESS_TRANSFER_WRITE_BIT;
+            barriers[0].oldLayout     = PVK_IMAGE_LAYOUT_UNDEFINED;
+            barriers[0].newLayout     = PVK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            barriers[0].image         = t->mirrorTables[k];
+            pvkCmdPipelineBarrier(cmd, PVK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, PVK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL,
+                                  1, barriers);
+            pvkCmdCopyBufferToImage(cmd, t->mirrorTableStaging[k], t->mirrorTables[k], PVK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                                    &copy);
+            barriers[0].srcAccessMask = PVK_ACCESS_TRANSFER_WRITE_BIT;
+            barriers[0].dstAccessMask = PVK_ACCESS_SHADER_READ_BIT;
+            barriers[0].oldLayout     = PVK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            barriers[0].newLayout     = PVK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            pvkCmdPipelineBarrier(cmd, PVK_PIPELINE_STAGE_TRANSFER_BIT, PVK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0,
+                                  NULL, 1, barriers);
+        }
     }
     return PVK_SUCCESS;
 }
 
 void pvklFreeModelStaging(PvklModel *model)
 {
-    uint32_t i;
+    uint32_t i, k;
 
     if (!model)
         return;
@@ -768,12 +862,18 @@ void pvklFreeModelStaging(PvklModel *model)
         pvkFreeMemory(model->device, t->colorTableStagingMemory);
         t->staging = t->colorTableStaging = NULL;
         t->stagingMemory = t->colorTableStagingMemory = NULL;
+        for (k = 0; k < 3; k++) {
+            pvkDestroyBuffer(model->device, t->mirrorTableStaging[k]);
+            pvkFreeMemory(model->device, t->mirrorTableStagingMemory[k]);
+            t->mirrorTableStaging[k]       = NULL;
+            t->mirrorTableStagingMemory[k] = NULL;
+        }
     }
 }
 
 void pvklFreeModel(PvklModel *model)
 {
-    uint32_t i;
+    uint32_t i, k;
 
     if (!model || !model->device)
         return;
@@ -786,6 +886,10 @@ void pvklFreeModel(PvklModel *model)
         pvkFreeMemory(model->device, t->memory);
         pvkDestroyImage(model->device, t->colorTable);
         pvkFreeMemory(model->device, t->colorTableMemory);
+        for (k = 0; k < 3; k++) {
+            pvkDestroyImage(model->device, t->mirrorTables[k]);
+            pvkFreeMemory(model->device, t->mirrorTableMemory[k]);
+        }
     }
     free(model->textures);
     pvkDestroyBuffer(model->device, model->vertexBuffer);
@@ -794,4 +898,403 @@ void pvklFreeModel(PvklModel *model)
     pvkFreeMemory(model->device, model->indexMemory);
     free((void *)model->file);
     memset(model, 0, sizeof(*model));
+}
+
+PvkResult pvklCreateMaterialSet(const PvklModel *model, uint32_t material, const PvklMaterialSetCreateInfo *info,
+                                PvklMaterialSet *set)
+{
+    PvkDescriptorSetAllocateInfo allocInfo = { 0 };
+    PvkDescriptorImageInfo imageInfos[PVKL_MATERIAL_TEXTURE_COUNT], environmentInfo = { 0 };
+    int mirrors;
+    uint32_t mirrorSlot, mirrorTexture;
+    PvkDescriptorBufferInfo bufferInfo = { 0 };
+    PvkWriteDescriptorSet writes[PVKL_MATERIAL_TEXTURE_COUNT + 3];
+    PvkBufferCreateInfo bufferCreate = { .size = sizeof(PvklMaterialFactors) };
+    PvkMemoryAllocateInfo memoryInfo = { 0 };
+    PvkMemoryRequirements req;
+    PvklMaterialFactors *factors;
+    const PvklMaterial *m;
+    uint32_t textures[PVKL_MATERIAL_TEXTURE_COUNT], i, n, count;
+    void *mapped;
+    PvkResult res;
+
+    if (set)
+        memset(set, 0, sizeof(*set));
+    if (!model || !model->device || !info || !set || !info->descriptorPool || !info->setLayout || !info->sampler) {
+        pvk_error("pvklCreateMaterialSet: model, info, set, descriptorPool, setLayout and sampler must not be NULL\n");
+        return PVK_ERROR_VALIDATION_FAILED;
+    }
+    if (info->environment && (!(info->distance > 0.0f) || !info->environmentLevels)) {
+        pvk_error("pvklCreateMaterialSet: with an environment, distance must be above 0 and environmentLevels at least 1\n");
+        return PVK_ERROR_VALIDATION_FAILED;
+    }
+    if (material >= model->materialCount) {
+        pvk_error("pvklCreateMaterialSet: material %u of %u\n", (unsigned)material, (unsigned)model->materialCount);
+        return PVK_ERROR_VALIDATION_FAILED;
+    }
+    m = &model->materials[material];
+    textures[PVKL_MATERIAL_TEXTURE_BASE_COLOR]         = m->baseColorTexture;
+    textures[PVKL_MATERIAL_TEXTURE_METALLIC_ROUGHNESS] = m->metallicRoughnessTexture;
+    textures[PVKL_MATERIAL_TEXTURE_NORMAL]             = m->normalTexture;
+    textures[PVKL_MATERIAL_TEXTURE_OCCLUSION]          = m->occlusionTexture;
+    textures[PVKL_MATERIAL_TEXTURE_EMISSIVE]           = m->emissiveTexture;
+
+    allocInfo.descriptorPool     = info->descriptorPool;
+    allocInfo.descriptorSetCount = 1;
+    allocInfo.setLayouts         = &info->setLayout;
+    /* The texture whose mirror color tables sets 1 to 3 hold. */
+    mirrors = info->environment != NULL;
+    mirrorSlot = m->alphaMode == PVKL_ALPHA_MODE_OPAQUE ? PVKL_MATERIAL_TEXTURE_BASE_COLOR : PVKL_MATERIAL_TEXTURE_OCCLUSION;
+    mirrorTexture = m->alphaMode == PVKL_ALPHA_MODE_OPAQUE ? m->baseColorTexture : m->occlusionTexture;
+    if (mirrors && (mirrorTexture == PVKL_NONE || !model->textures[mirrorTexture].mirrorTables[2])) {
+        pvk_error("pvklCreateMaterialSet: to mirror an environment, material %u needs a %s texture with a "
+                  "PVK_FORMAT_CT32 color table\n", (unsigned)material,
+                  m->alphaMode == PVKL_ALPHA_MODE_OPAQUE ? "base color" : "metal color");
+        return PVK_ERROR_VALIDATION_FAILED;
+    }
+    set->setCount = mirrors ? PVKL_MATERIAL_SET_COUNT : 1;
+    for (n = 0; n < set->setCount; n++)
+        if ((res = pvkAllocateDescriptorSets(model->device, &allocInfo, &set->sets[n])) != PVK_SUCCESS)
+            goto fail;
+    if (mirrors) {
+        /* The GS adds mipLodBias to log2(w), and w is near the distance: the roughness is left to pick the level.
+         * The sphere map's rim is one direction, so its edge must not wrap. */
+        PvkSamplerCreateInfo samplerInfo = {
+            .magFilter = PVK_FILTER_LINEAR, .minFilter = PVK_FILTER_LINEAR, .mipmapMode = PVK_SAMPLER_MIPMAP_MODE_LINEAR,
+            .addressModeU = PVK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeV = PVK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .mipLodBias = info->roughness * (float)(info->environmentLevels - 1) - log2f(info->distance),
+            .maxLod = PVK_LOD_CLAMP_NONE,
+        };
+
+        if ((res = pvkCreateSampler(model->device, &samplerInfo, &set->environmentSampler)) != PVK_SUCCESS)
+            goto fail;
+    }
+    if ((res = pvkCreateBuffer(model->device, &bufferCreate, &set->factors)) != PVK_SUCCESS)
+        goto fail;
+    pvkGetBufferMemoryRequirements(model->device, set->factors, &req);
+    memoryInfo.allocationSize = req.size;
+    if ((res = pvklFindMemoryType(info->physicalDevice, req.memoryTypeBits, PVK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                                  &memoryInfo.memoryTypeIndex)) != PVK_SUCCESS ||
+        (res = pvkAllocateMemory(model->device, &memoryInfo, &set->factorsMemory)) != PVK_SUCCESS ||
+        (res = pvkBindBufferMemory(model->device, set->factors, set->factorsMemory, 0)) != PVK_SUCCESS ||
+        (res = pvkMapMemory(model->device, set->factorsMemory, 0, sizeof(PvklMaterialFactors), &mapped)) != PVK_SUCCESS)
+        goto fail;
+    factors = mapped;
+    memcpy(factors->baseColorFactor, m->baseColorFactor, sizeof(factors->baseColorFactor));
+    memcpy(factors->emissiveFactor, m->emissiveFactor, sizeof(factors->emissiveFactor));
+    factors->metallicFactor    = m->metallicFactor;
+    factors->roughnessFactor   = m->roughnessFactor;
+    factors->normalScale       = m->normalScale;
+    factors->occlusionStrength = m->occlusionStrength;
+    factors->alphaCutoff       = m->alphaCutoff;
+    pvkUnmapMemory(model->device, set->factorsMemory);
+
+    bufferInfo.buffer = set->factors;
+    bufferInfo.range  = PVK_WHOLE_SIZE;
+    for (n = 0; n < set->setCount; n++) {
+        memset(writes, 0, sizeof(writes));
+        memset(imageInfos, 0, sizeof(imageInfos));
+        count = 0;
+        /* A texture the material lacks leaves its binding unwritten. */
+        for (i = 0; i < PVKL_MATERIAL_TEXTURE_COUNT; i++) {
+            if (textures[i] == PVKL_NONE)
+                continue;
+            imageInfos[i].sampler    = info->sampler;
+            imageInfos[i].imageView  = model->textures[textures[i]].view;
+            imageInfos[i].colorTable = model->textures[textures[i]].colorTable;
+            /* Sets 1 to 3: the mirrored texture with the mirror color table of red, green or blue. */
+            if (n && i == mirrorSlot)
+                imageInfos[i].colorTable = model->textures[textures[i]].mirrorTables[n - 1];
+            writes[count].dstSet         = set->sets[n];
+            writes[count].dstBinding     = i;
+            writes[count].descriptorType = PVK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            writes[count].imageInfo      = &imageInfos[i];
+            count++;
+        }
+        writes[count].dstSet         = set->sets[n];
+        writes[count].dstBinding     = PVKL_MATERIAL_BINDING_FACTORS;
+        writes[count].descriptorType = PVK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        writes[count].bufferInfo     = &bufferInfo;
+        count++;
+        if (info->frame.buffer) {
+            writes[count].dstSet         = set->sets[n];
+            writes[count].dstBinding     = PVKL_MATERIAL_BINDING_FRAME;
+            writes[count].descriptorType = PVK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            writes[count].bufferInfo     = &info->frame;
+            count++;
+        }
+        if (mirrors && n == 0) {
+            environmentInfo.sampler    = set->environmentSampler;
+            environmentInfo.imageView  = info->environment;
+            writes[count].dstSet         = set->sets[n];
+            writes[count].dstBinding     = PVKL_MATERIAL_BINDING_ENVIRONMENT;
+            writes[count].descriptorType = PVK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            writes[count].imageInfo      = &environmentInfo;
+            count++;
+        }
+        pvkUpdateDescriptorSets(model->device, count, writes);
+    }
+    return PVK_SUCCESS;
+
+fail:
+    pvk_error("pvklCreateMaterialSet: failed (%d)\n", (int)res);
+    pvklDestroyMaterialSet(model->device, set);
+    return res;
+}
+
+void pvklDestroyMaterialSet(PvkDevice device, PvklMaterialSet *set)
+{
+    if (!set)
+        return;
+    if (set->factors)
+        pvkDestroyBuffer(device, set->factors);
+    if (set->factorsMemory)
+        pvkFreeMemory(device, set->factorsMemory);
+    if (set->environmentSampler)
+        pvkDestroySampler(device, set->environmentSampler);
+    memset(set, 0, sizeof(*set));
+}
+
+/* A draw of a material. channel 0 writes red, green and blue; 1 to 3 write that one channel; 4 writes alpha.
+ * first: compare LESS and write depth. set: index into PvklMaterialSet::sets. */
+typedef struct MaterialDraw {
+    PvklMaterialPass     pass;
+    PvklMaterialFragment fragment;
+    PvkBlendFactor       src, dst;
+    uint8_t              first, channel, set;
+} MaterialDraw;
+
+/* The GS multiplies a color by an alpha only: the environment is drawn as is, then each color channel of the
+ * pixel is multiplied by what the surface mirrors of the channel, Cd * (1 - As). */
+static const MaterialDraw opaqueDraws[] = {
+    { PVKL_MATERIAL_PASS_ENVIRONMENT, PVKL_MATERIAL_FRAGMENT_ENVIRONMENT, PVK_BLEND_FACTOR_ONE, PVK_BLEND_FACTOR_ZERO, 1, 0, 0 },
+    { PVKL_MATERIAL_PASS_MIRROR,      PVKL_MATERIAL_FRAGMENT_BASE_COLOR,  PVK_BLEND_FACTOR_ZERO, PVK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, 0, 1, 1 },
+    { PVKL_MATERIAL_PASS_MIRROR,      PVKL_MATERIAL_FRAGMENT_BASE_COLOR,  PVK_BLEND_FACTOR_ZERO, PVK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, 0, 2, 2 },
+    { PVKL_MATERIAL_PASS_MIRROR,      PVKL_MATERIAL_FRAGMENT_BASE_COLOR,  PVK_BLEND_FACTOR_ZERO, PVK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, 0, 3, 3 },
+    { PVKL_MATERIAL_PASS_DIFFUSE,     PVKL_MATERIAL_FRAGMENT_BASE_COLOR,  PVK_BLEND_FACTOR_SRC_ALPHA, PVK_BLEND_FACTOR_ONE, 0, 0, 0 },
+    { PVKL_MATERIAL_PASS_EMISSIVE,    PVKL_MATERIAL_FRAGMENT_EMISSIVE,    PVK_BLEND_FACTOR_ONE, PVK_BLEND_FACTOR_ONE, 0, 0, 0 },
+};
+
+/* MASK and BLEND: per color channel, the framebuffer's alpha becomes what the surface mirrors of the channel,
+ * then the environment times that alpha is added, Cs * Ad + Cd. */
+static const MaterialDraw maskDraws[] = {
+    { PVKL_MATERIAL_PASS_DIFFUSE,     PVKL_MATERIAL_FRAGMENT_COMPOSITE_MASK, PVK_BLEND_FACTOR_ONE, PVK_BLEND_FACTOR_ZERO, 1, 0, 0 },
+    { PVKL_MATERIAL_PASS_METAL,       PVKL_MATERIAL_FRAGMENT_METAL,       PVK_BLEND_FACTOR_ZERO, PVK_BLEND_FACTOR_ONE, 0, 4, 1 },
+    { PVKL_MATERIAL_PASS_ENVIRONMENT, PVKL_MATERIAL_FRAGMENT_ENVIRONMENT, PVK_BLEND_FACTOR_DST_ALPHA, PVK_BLEND_FACTOR_ONE, 0, 1, 0 },
+    { PVKL_MATERIAL_PASS_METAL,       PVKL_MATERIAL_FRAGMENT_METAL,       PVK_BLEND_FACTOR_ZERO, PVK_BLEND_FACTOR_ONE, 0, 4, 2 },
+    { PVKL_MATERIAL_PASS_ENVIRONMENT, PVKL_MATERIAL_FRAGMENT_ENVIRONMENT, PVK_BLEND_FACTOR_DST_ALPHA, PVK_BLEND_FACTOR_ONE, 0, 2, 0 },
+    { PVKL_MATERIAL_PASS_METAL,       PVKL_MATERIAL_FRAGMENT_METAL,       PVK_BLEND_FACTOR_ZERO, PVK_BLEND_FACTOR_ONE, 0, 4, 3 },
+    { PVKL_MATERIAL_PASS_ENVIRONMENT, PVKL_MATERIAL_FRAGMENT_ENVIRONMENT, PVK_BLEND_FACTOR_DST_ALPHA, PVK_BLEND_FACTOR_ONE, 0, 3, 0 },
+    { PVKL_MATERIAL_PASS_EMISSIVE,    PVKL_MATERIAL_FRAGMENT_EMISSIVE_MASK,  PVK_BLEND_FACTOR_ONE, PVK_BLEND_FACTOR_ONE, 0, 0, 0 },
+};
+static const MaterialDraw blendDraws[] = {
+    { PVKL_MATERIAL_PASS_LIT,         PVKL_MATERIAL_FRAGMENT_COMPOSITE,   PVK_BLEND_FACTOR_SRC_ALPHA, PVK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, 0, 0, 0 },
+    { PVKL_MATERIAL_PASS_METAL,       PVKL_MATERIAL_FRAGMENT_METAL,       PVK_BLEND_FACTOR_ZERO, PVK_BLEND_FACTOR_ONE, 0, 4, 1 },
+    { PVKL_MATERIAL_PASS_ENVIRONMENT, PVKL_MATERIAL_FRAGMENT_ENVIRONMENT, PVK_BLEND_FACTOR_DST_ALPHA, PVK_BLEND_FACTOR_ONE, 0, 1, 0 },
+    { PVKL_MATERIAL_PASS_METAL,       PVKL_MATERIAL_FRAGMENT_METAL,       PVK_BLEND_FACTOR_ZERO, PVK_BLEND_FACTOR_ONE, 0, 4, 2 },
+    { PVKL_MATERIAL_PASS_ENVIRONMENT, PVKL_MATERIAL_FRAGMENT_ENVIRONMENT, PVK_BLEND_FACTOR_DST_ALPHA, PVK_BLEND_FACTOR_ONE, 0, 2, 0 },
+    { PVKL_MATERIAL_PASS_METAL,       PVKL_MATERIAL_FRAGMENT_METAL,       PVK_BLEND_FACTOR_ZERO, PVK_BLEND_FACTOR_ONE, 0, 4, 3 },
+    { PVKL_MATERIAL_PASS_ENVIRONMENT, PVKL_MATERIAL_FRAGMENT_ENVIRONMENT, PVK_BLEND_FACTOR_DST_ALPHA, PVK_BLEND_FACTOR_ONE, 0, 3, 0 },
+    { PVKL_MATERIAL_PASS_EMISSIVE,    PVKL_MATERIAL_FRAGMENT_EMISSIVE,    PVK_BLEND_FACTOR_ONE, PVK_BLEND_FACTOR_ONE, 0, 0, 0 },
+};
+
+/* Without an environment nothing is mirrored: the whole surface, metal too, is its color times the light
+ * of PvklMaterialFrame. */
+static const MaterialDraw plainOpaqueDraws[] = {
+    { PVKL_MATERIAL_PASS_DIFFUSE,  PVKL_MATERIAL_FRAGMENT_BASE_COLOR, PVK_BLEND_FACTOR_ONE, PVK_BLEND_FACTOR_ZERO, 1, 0, 0 },
+    { PVKL_MATERIAL_PASS_EMISSIVE, PVKL_MATERIAL_FRAGMENT_EMISSIVE,   PVK_BLEND_FACTOR_ONE, PVK_BLEND_FACTOR_ONE, 0, 0, 0 },
+};
+static const MaterialDraw plainMaskDraws[] = {
+    { PVKL_MATERIAL_PASS_DIFFUSE,  PVKL_MATERIAL_FRAGMENT_COMPOSITE_MASK, PVK_BLEND_FACTOR_ONE, PVK_BLEND_FACTOR_ZERO, 1, 0, 0 },
+    { PVKL_MATERIAL_PASS_DIFFUSE,  PVKL_MATERIAL_FRAGMENT_METAL_MASK,     PVK_BLEND_FACTOR_ONE, PVK_BLEND_FACTOR_ONE, 0, 0, 0 },
+    { PVKL_MATERIAL_PASS_EMISSIVE, PVKL_MATERIAL_FRAGMENT_EMISSIVE_MASK,  PVK_BLEND_FACTOR_ONE, PVK_BLEND_FACTOR_ONE, 0, 0, 0 },
+};
+static const MaterialDraw plainBlendDraws[] = {
+    { PVKL_MATERIAL_PASS_LIT,      PVKL_MATERIAL_FRAGMENT_COMPOSITE, PVK_BLEND_FACTOR_SRC_ALPHA, PVK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, 0, 0, 0 },
+    { PVKL_MATERIAL_PASS_DIFFUSE,  PVKL_MATERIAL_FRAGMENT_METAL,     PVK_BLEND_FACTOR_ONE, PVK_BLEND_FACTOR_ONE, 0, 0, 0 },
+    { PVKL_MATERIAL_PASS_EMISSIVE, PVKL_MATERIAL_FRAGMENT_EMISSIVE,  PVK_BLEND_FACTOR_ONE, PVK_BLEND_FACTOR_ONE, 0, 0, 0 },
+};
+
+/* The PvklAttribute locations each pass's vertex shader reads. */
+static const struct {
+    uint32_t locations[4];
+    uint32_t count;
+} passInputs[PVKL_MATERIAL_PASS_COUNT] = {
+    [PVKL_MATERIAL_PASS_ENVIRONMENT] = { { PVKL_ATTRIBUTE_POSITION, PVKL_ATTRIBUTE_NORMAL_TEXTURE }, 2 },
+    [PVKL_MATERIAL_PASS_MIRROR]      = { { PVKL_ATTRIBUTE_POSITION, PVKL_ATTRIBUTE_TEXCOORD, PVKL_ATTRIBUTE_MATERIAL,
+                                           PVKL_ATTRIBUTE_NORMAL_TEXTURE }, 4 },
+    [PVKL_MATERIAL_PASS_DIFFUSE]     = { { PVKL_ATTRIBUTE_POSITION, PVKL_ATTRIBUTE_TEXCOORD, PVKL_ATTRIBUTE_MATERIAL,
+                                           PVKL_ATTRIBUTE_NORMAL_TEXTURE }, 4 },
+    [PVKL_MATERIAL_PASS_EMISSIVE]    = { { PVKL_ATTRIBUTE_POSITION, PVKL_ATTRIBUTE_TEXCOORD }, 2 },
+    [PVKL_MATERIAL_PASS_METAL]       = { { PVKL_ATTRIBUTE_POSITION, PVKL_ATTRIBUTE_TEXCOORD }, 2 },
+    [PVKL_MATERIAL_PASS_LIT]         = { { PVKL_ATTRIBUTE_POSITION, PVKL_ATTRIBUTE_TEXCOORD, PVKL_ATTRIBUTE_MATERIAL,
+                                           PVKL_ATTRIBUTE_NORMAL_TEXTURE }, 4 },
+};
+
+void pvklGetMaterialDraws(const PvklMaterial *material, PvkImageView environment, uint32_t *drawCount,
+                          PvklMaterialDraw *draws)
+{
+    const MaterialDraw *table;
+    uint32_t tableCount, i, count = 0;
+
+    if (!material || !drawCount) {
+        pvk_error("pvklGetMaterialDraws: material and drawCount must not be NULL\n");
+        return;
+    }
+#define PICK(t) do { table = t; tableCount = sizeof(t) / sizeof(t[0]); } while (0)
+    if (material->alphaMode == PVKL_ALPHA_MODE_BLEND) {
+        if (environment) PICK(blendDraws); else PICK(plainBlendDraws);
+    } else if (material->alphaMode == PVKL_ALPHA_MODE_MASK) {
+        if (environment) PICK(maskDraws); else PICK(plainMaskDraws);
+    } else {
+        if (environment) PICK(opaqueDraws); else PICK(plainOpaqueDraws);
+    }
+#undef PICK
+    for (i = 0; i < tableCount; i++) {
+        const MaterialDraw *d = &table[i];
+        PvklMaterialDraw *out;
+
+        if (d->pass == PVKL_MATERIAL_PASS_EMISSIVE && material->emissiveTexture == PVKL_NONE)
+            continue;
+        if (draws && count < *drawCount) {
+            out = &draws[count];
+            memset(out, 0, sizeof(*out));
+            out->pass                = d->pass;
+            out->fragment            = d->fragment;
+            out->blendEnable         = !(d->src == PVK_BLEND_FACTOR_ONE && d->dst == PVK_BLEND_FACTOR_ZERO);
+            out->srcColorBlendFactor = d->src;
+            out->dstColorBlendFactor = d->dst;
+            out->colorWriteMask      = (d->channel == 1 ? PVK_COLOR_COMPONENT_R_BIT
+                                        : d->channel == 2 ? PVK_COLOR_COMPONENT_G_BIT
+                                        : d->channel == 3 ? PVK_COLOR_COMPONENT_B_BIT
+                                        : d->channel == 4 ? PVK_COLOR_COMPONENT_A_BIT
+                                        : PVK_COLOR_COMPONENT_R_BIT | PVK_COLOR_COMPONENT_G_BIT | PVK_COLOR_COMPONENT_B_BIT);
+            out->depthWriteEnable    = d->first;
+            out->depthCompareOp      = d->first ? PVK_COMPARE_OP_LESS : PVK_COMPARE_OP_LESS_OR_EQUAL;
+            out->set                 = d->set;
+            out->locationCount       = passInputs[d->pass].count;
+            memcpy(out->locations, passInputs[d->pass].locations, sizeof(out->locations));
+        }
+        if (!draws || count < *drawCount)
+            count++;
+    }
+    *drawCount = count;
+}
+
+void pvklGetEnvironmentIrradiance(const void *texels, uint32_t size, float *irradiance)
+{
+    const uint8_t *t = texels;
+    float sum[4][3] = { { 0.0f } }, total = 0.0f;
+    uint32_t x, y;
+    int k, c;
+
+    if (!texels || !size || !irradiance) {
+        pvk_error("pvklGetEnvironmentIrradiance: texels and irradiance must not be NULL and size not 0\n");
+        return;
+    }
+    for (y = 0; y < size; y++)
+        for (x = 0; x < size; x++) {
+            float s = ((float)x + 0.5f) / (float)size * 2.0f - 1.0f, u = 1.0f - ((float)y + 0.5f) / (float)size * 2.0f;
+            float r2 = s * s + u * u, nz, d[4];
+
+            if (r2 >= 1.0f)
+                continue;
+            /* The direction the texel mirrors; nz is the solid angle the texel covers. */
+            nz = sqrtf(1.0f - r2);
+            d[0] = 2.0f * s * nz; d[1] = 2.0f * u * nz; d[2] = 2.0f * nz * nz - 1.0f; d[3] = 1.0f;
+            for (k = 0; k < 4; k++)
+                for (c = 0; c < 3; c++)
+                    sum[k][c] += (float)t[(y * size + x) * 4 + c] / 255.0f * d[k] * nz;
+            total += nz;
+        }
+    /* The mean of the colors plus twice their mean along each axis. */
+    memset(irradiance, 0, 16 * sizeof(float));
+    for (k = 0; k < 4; k++)
+        for (c = 0; c < 3; c++)
+            irradiance[k * 4 + c] = sum[k][c] / total * (k < 3 ? 2.0f : 1.0f);
+}
+
+/* ---------------------------------------------------------------- material shaders */
+
+#include "material/build/pbr_environment_vert.c"
+#include "material/build/pbr_mirror_vert.c"
+#include "material/build/pbr_diffuse_vert.c"
+#include "material/build/pbr_emissive_vert.c"
+#include "material/build/pbr_lit_vert.c"
+#include "material/build/pbr_metal_vert.c"
+#include "material/build/pbr_base_color_frag.c"
+#include "material/build/pbr_emissive_frag.c"
+#include "material/build/pbr_environment_frag.c"
+#include "material/build/pbr_composite_frag.c"
+#include "material/build/pbr_composite_mask_frag.c"
+#include "material/build/pbr_emissive_mask_frag.c"
+#include "material/build/pbr_metal_frag.c"
+#include "material/build/pbr_metal_mask_frag.c"
+
+PvkResult pvklCreateMaterialShaders(PvkDevice device, PvkShaderModule *vertex, PvkShaderModule *fragment)
+{
+    const struct { const unsigned char *code; unsigned int size; } programs[PVKL_MATERIAL_PASS_COUNT + PVKL_MATERIAL_FRAGMENT_COUNT] = {
+        [PVKL_MATERIAL_PASS_ENVIRONMENT] = { pvkl_material_pbr_environment_vert, size_pvkl_material_pbr_environment_vert },
+        [PVKL_MATERIAL_PASS_MIRROR]    = { pvkl_material_pbr_mirror_vert, size_pvkl_material_pbr_mirror_vert },
+        [PVKL_MATERIAL_PASS_DIFFUSE]   = { pvkl_material_pbr_diffuse_vert, size_pvkl_material_pbr_diffuse_vert },
+        [PVKL_MATERIAL_PASS_EMISSIVE]  = { pvkl_material_pbr_emissive_vert, size_pvkl_material_pbr_emissive_vert },
+        [PVKL_MATERIAL_PASS_LIT]       = { pvkl_material_pbr_lit_vert, size_pvkl_material_pbr_lit_vert },
+        [PVKL_MATERIAL_PASS_METAL]     = { pvkl_material_pbr_metal_vert, size_pvkl_material_pbr_metal_vert },
+        [PVKL_MATERIAL_PASS_COUNT + PVKL_MATERIAL_FRAGMENT_BASE_COLOR] =
+            { pvkl_material_pbr_base_color_frag, size_pvkl_material_pbr_base_color_frag },
+        [PVKL_MATERIAL_PASS_COUNT + PVKL_MATERIAL_FRAGMENT_EMISSIVE] =
+            { pvkl_material_pbr_emissive_frag, size_pvkl_material_pbr_emissive_frag },
+        [PVKL_MATERIAL_PASS_COUNT + PVKL_MATERIAL_FRAGMENT_ENVIRONMENT] =
+            { pvkl_material_pbr_environment_frag, size_pvkl_material_pbr_environment_frag },
+        [PVKL_MATERIAL_PASS_COUNT + PVKL_MATERIAL_FRAGMENT_COMPOSITE] =
+            { pvkl_material_pbr_composite_frag, size_pvkl_material_pbr_composite_frag },
+        [PVKL_MATERIAL_PASS_COUNT + PVKL_MATERIAL_FRAGMENT_COMPOSITE_MASK] =
+            { pvkl_material_pbr_composite_mask_frag, size_pvkl_material_pbr_composite_mask_frag },
+        [PVKL_MATERIAL_PASS_COUNT + PVKL_MATERIAL_FRAGMENT_EMISSIVE_MASK] =
+            { pvkl_material_pbr_emissive_mask_frag, size_pvkl_material_pbr_emissive_mask_frag },
+        [PVKL_MATERIAL_PASS_COUNT + PVKL_MATERIAL_FRAGMENT_METAL] =
+            { pvkl_material_pbr_metal_frag, size_pvkl_material_pbr_metal_frag },
+        [PVKL_MATERIAL_PASS_COUNT + PVKL_MATERIAL_FRAGMENT_METAL_MASK] =
+            { pvkl_material_pbr_metal_mask_frag, size_pvkl_material_pbr_metal_mask_frag },
+    };
+    uint32_t i;
+
+    if (!device || !vertex || !fragment) {
+        pvk_error("pvklCreateMaterialShaders: device, vertex or fragment is NULL\n");
+        return PVK_ERROR_VALIDATION_FAILED;
+    }
+    memset(vertex, 0, PVKL_MATERIAL_PASS_COUNT * sizeof(*vertex));
+    memset(fragment, 0, PVKL_MATERIAL_FRAGMENT_COUNT * sizeof(*fragment));
+    for (i = 0; i < PVKL_MATERIAL_PASS_COUNT + PVKL_MATERIAL_FRAGMENT_COUNT; i++) {
+        PvkShaderModuleCreateInfo info = {
+            .sType = PVK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = programs[i].size,
+            .pCode = (const uint32_t *)programs[i].code,
+        };
+        PvkShaderModule *module = i < PVKL_MATERIAL_PASS_COUNT ? &vertex[i] : &fragment[i - PVKL_MATERIAL_PASS_COUNT];
+        PvkResult res = pvkCreateShaderModule(device, &info, module);
+
+        if (res != PVK_SUCCESS) {
+            pvklDestroyMaterialShaders(device, vertex, fragment);
+            return res;
+        }
+    }
+    return PVK_SUCCESS;
+}
+
+void pvklDestroyMaterialShaders(PvkDevice device, PvkShaderModule *vertex, PvkShaderModule *fragment)
+{
+    uint32_t i;
+
+    if (!device || !vertex || !fragment)
+        return;
+    for (i = 0; i < PVKL_MATERIAL_PASS_COUNT; i++) {
+        if (vertex[i])
+            pvkDestroyShaderModule(device, vertex[i]);
+        vertex[i] = NULL;
+    }
+    for (i = 0; i < PVKL_MATERIAL_FRAGMENT_COUNT; i++) {
+        if (fragment[i])
+            pvkDestroyShaderModule(device, fragment[i]);
+        fragment[i] = NULL;
+    }
 }

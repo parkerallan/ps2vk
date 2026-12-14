@@ -45,12 +45,14 @@
 #define PS2VK_VU1_LAYOUT_H
 
 #define PVK_VU1_CONTEXT_ADDR      0
-#define PVK_VU1_CTX_VIEWPORT_SCALE  0
-#define PVK_VU1_CTX_VIEWPORT_OFFSET 1
+#define PVK_VU1_CTX_VIEWPORT_SCALE  0 /* w: depth clip, x scale / pixels from the viewport's center to the
+                                         nearer end of the GS's x coordinates */
+#define PVK_VU1_CTX_VIEWPORT_OFFSET 1 /* w: the same for y */
 #define PVK_VU1_CTX_COLOR_SCALE     2
 #define PVK_VU1_CTX_CULL            3 /* x: winding sign flip per triangle (-1 strip, 1 else);
-                                         y: int, 1 for a fan; z: int, vertices per triangle
-                                         (3 list, 1 strip/fan), 0 = no culling; w: int 0x8000 (ADC) */
+                                         y: int, 1 for a fan, plus 0x20 when a depth clip pipeline culls by
+                                         winding; z: int, vertices per triangle (3 list, 1 strip/fan),
+                                         0 = no culling and no depth clip; w: int 0x8000 (ADC) */
 #define PVK_VU1_CONTEXT_QWORDS    4
 
 #define PVK_VU1_PUSH_ADDR         4

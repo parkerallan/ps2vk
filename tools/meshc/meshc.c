@@ -15,7 +15,7 @@
 #include "ps2vk_vu1_layout.h"
 
 /* The file is these structures as the PC lays them out: 4-byte members only. */
-typedef char mesh_size_check[sizeof(PvklMesh) == 280 ? 1 : -1];
+typedef char mesh_size_check[sizeof(PvklMesh) == 348 ? 1 : -1];
 typedef char node_size_check[sizeof(PvklNode) == 76 ? 1 : -1];
 typedef char header_size_check[sizeof(PvklModelHeader) == 80 ? 1 : -1];
 
@@ -118,7 +118,7 @@ static const Fmt vertexFormats[] = {
     { "R8G8_SNORM",           PVK_FORMAT_R8G8_SNORM,           2, 1, KIND_SNORM },
 };
 
-/* The formats each attribute's option takes, in PvklAttribute order. */
+/* The formats each attribute's option takes, in PvklAttribute order; the first is the default. */
 static const struct {
     const char *option, *gltfName;
     const char *formats[6];
@@ -129,7 +129,10 @@ static const struct {
     { "--color",    "COLOR_0",    { "R32G32B32A32_SFLOAT", "R16G16B16A16_UNORM", "R8G8B8A8_UNORM" } },
     { "--joints",   "JOINTS_0",   { "R16G16B16A16_USCALED", "R8G8B8A8_USCALED" } },
     { "--weights",  "WEIGHTS_0",  { "R32G32B32A32_SFLOAT", "R16G16B16A16_UNORM", "R8G8B8A8_UNORM" } },
-    { "--tangent",  "TANGENT",    { "R32G32B32A32_SFLOAT", "R16G16B16A16_SNORM", "R8G8B8A8_SNORM" } },
+    /* No option: tangents are R8G8B8A8_SNORM, and the material's textures at each vertex R32G32B32_SFLOAT. */
+    { NULL,         "TANGENT",    { "R8G8B8A8_SNORM" } },
+    { NULL, "the occlusion and metallic-roughness textures", { "R32G32B32_SFLOAT" } },
+    { NULL, "the normal texture", { "R32G32B32_SFLOAT" } },
 };
 
 static const Fmt *attributeFormat[PVKL_MAX_MESH_ATTRIBUTES];
@@ -212,6 +215,7 @@ typedef struct Tex {
     const cgltf_image *image;
     PvklModelTexture   rec;
     uint8_t           *texels;
+    uint8_t           *rgba; /* width x height texels of 8-bit red, green, blue, alpha */
     uint8_t            table[1024];
 } Tex;
 
@@ -499,6 +503,252 @@ static uint8_t *reduce_colors(const uint8_t *rgba, size_t n, uint32_t entries, u
 }
 
 /* The texture of a glTF image, converted the first time a material names the image. */
+/* The base color image whose texels take the relief of reliefNormal, times reliefScale. */
+static const cgltf_image *reliefBase, *reliefComposite, *reliefNormal;
+static float reliefScale;
+
+/* How much a texel is darkened in a groove and brightened on a ridge, per unit the slope changes across the texel. */
+#define RELIEF 1.4f
+
+/* The gray a ridge gains per unit of spread, of 255: a ridge catches light on a dark base color too. */
+#define RELIEF_HIGHLIGHT 110.0f
+
+/* Shades the base color's texels by how the normal texture's slopes close in (a groove) or spread (a ridge). */
+static void bake_relief(const cgltf_data *data, uint8_t *rgba, uint32_t W, uint32_t H, uint32_t w, uint32_t h)
+{
+    char name[300];
+    uint32_t nw, nh, x, y;
+    size_t size;
+    uint8_t *bytes, *src;
+    float *gx, *gy;
+    int c;
+
+    snprintf(name, sizeof(name), "%u (the normal texture)", (unsigned)(reliefNormal - data->images));
+    bytes = image_bytes(reliefNormal, name, &size);
+    src = decode_png(name, bytes, size, &nw, &nh);
+    free(bytes);
+    gx = xalloc((size_t)nw * nh * sizeof(float));
+    gy = xalloc((size_t)nw * nh * sizeof(float));
+    for (y = 0; y < nh; y++)
+        for (x = 0; x < nw; x++) {
+            const uint8_t *t = src + ((size_t)y * nw + x) * 4;
+            float nz = (float)t[2] / 255.0f * 2.0f - 1.0f;
+
+            if (nz < 0.2f)
+                nz = 0.2f;
+            gx[(size_t)y * nw + x] = -((float)t[0] / 255.0f * 2.0f - 1.0f) * reliefScale / nz;
+            gy[(size_t)y * nw + x] = -((float)t[1] / 255.0f * 2.0f - 1.0f) * reliefScale / nz;
+        }
+    for (y = 0; y < H; y++)
+        for (x = 0; x < W; x++) {
+            uint32_t sx = (x < w ? x : w - 1) * nw / w, sy = (y < h ? y : h - 1) * nh / h;
+            uint32_t l = (sx + nw - 1) % nw, r = (sx + 1) % nw, u = (sy + nh - 1) % nh, d = (sy + 1) % nh;
+            float spread = (gx[(size_t)sy * nw + r] - gx[(size_t)sy * nw + l] + gy[(size_t)d * nw + sx] - gy[(size_t)u * nw + sx]) * 0.5f;
+            float shade = 1.0f - RELIEF * spread, highlight = spread < 0.0f ? -spread * RELIEF_HIGHLIGHT : 0.0f;
+            uint8_t *t = rgba + ((size_t)y * W + x) * 4;
+
+            shade = shade < 0.4f ? 0.4f : shade > 1.6f ? 1.6f : shade;
+            highlight = highlight > 70.0f ? 70.0f : highlight;
+            for (c = 0; c < 3; c++) {
+                float v = (float)t[c] * shade + highlight + 0.5f;
+                t[c] = (uint8_t)(v > 255.0f ? 255.0f : v);
+            }
+        }
+    free(gx);
+    free(gy);
+    free(src);
+}
+
+/* The base color image of an opaque material, whose texels take the occlusion and the diffuse share. */
+static const cgltf_image *shareBase;
+static const cgltf_material *shareMaterial;
+static int shareKeepAlpha; /* 1: the material's alpha mode uses the alpha, so only the occlusion is written */
+
+/* The base color and emissive images of a material with alpha mode MASK, whose alpha takes the cut. */
+static const cgltf_image *maskBase, *maskEmissive;
+static const cgltf_material *maskMaterial;
+
+/* Four images per material: white stand-ins for a missing base color and a missing emissive
+ * image, and the composite and the metal color a MASK or BLEND material is drawn with. */
+#define MADE 4
+enum { SLOT_BASE_COLOR, SLOT_METALLIC_ROUGHNESS, SLOT_NORMAL, SLOT_OCCLUSION, SLOT_EMISSIVE, SLOTS };
+static cgltf_image *madeImages;
+static const cgltf_data *madeData;
+
+/* A primitive without a material gets glTF's default one, numbered after the file's materials. */
+static cgltf_material defaultMaterial;
+static int defaultUsed;
+
+static uint32_t material_number(const cgltf_material *m)
+{
+    return m == &defaultMaterial ? (uint32_t)madeData->materials_count : (uint32_t)(m - madeData->materials);
+}
+
+static const cgltf_material *numbered_material(uint32_t i)
+{
+    return i == madeData->materials_count ? &defaultMaterial : &madeData->materials[i];
+}
+
+static int is_made(const cgltf_image *image)
+{
+    return madeImages && image >= madeImages && image < madeImages + (madeData->materials_count + 1) * MADE;
+}
+
+static uint8_t *decode_slot(const cgltf_data *data, const cgltf_image *image, uint32_t *w, uint32_t *h);
+static const cgltf_image *slot_image(const cgltf_material *m, int slot);
+static uint8_t *composite_pixels(const cgltf_data *data, const cgltf_material *mat, int metal, uint32_t *w, uint32_t *h);
+
+/* The texels of a stand-in: white, as large as the material's first other texture, or 8x8. */
+static uint8_t *made_pixels(const cgltf_data *data, const cgltf_image *image, uint32_t *w, uint32_t *h)
+{
+    const cgltf_material *mat = numbered_material((uint32_t)((image - madeImages) / MADE));
+    const cgltf_texture *others[3] = {
+        mat->has_pbr_metallic_roughness ? mat->pbr_metallic_roughness.metallic_roughness_texture.texture : NULL,
+        mat->occlusion_texture.texture, mat->normal_texture.texture,
+    };
+    uint8_t *out;
+    int k;
+
+    if ((image - madeImages) % MADE >= 2)
+        return composite_pixels(data, mat, (image - madeImages) % MADE == 3, w, h);
+    *w = *h = 8;
+    for (k = 0; k < 3; k++)
+        if (others[k] && others[k]->image) {
+            free(decode_slot(data, others[k]->image, w, h));
+            break;
+        }
+    out = xalloc((size_t)*w * *h * 4);
+    memset(out, 255, (size_t)*w * *h * 4);
+    return out;
+}
+
+/* A decoded image of a material, or NULL: its size in *w, *h. */
+static uint8_t *decode_slot(const cgltf_data *data, const cgltf_image *image, uint32_t *w, uint32_t *h)
+{
+    char name[300];
+    size_t size;
+    uint8_t *bytes, *out;
+
+    if (!image)
+        return NULL;
+    if (is_made(image))
+        return made_pixels(data, image, w, h);
+    snprintf(name, sizeof(name), "%u", (unsigned)(image - data->images));
+    bytes = image_bytes(image, name, &size);
+    out = decode_png(name, bytes, size, w, h);
+    free(bytes);
+    return out;
+}
+
+/* Per texel: red, green, blue times the occlusion, and alpha = 1 - metallic * (1 - roughness), the diffuse share. */
+static void bake_share(const cgltf_data *data, uint8_t *rgba, uint32_t W, uint32_t H, uint32_t w, uint32_t h)
+{
+    const cgltf_material *mat = shareMaterial;
+    const cgltf_texture *mrTex = mat->has_pbr_metallic_roughness ? mat->pbr_metallic_roughness.metallic_roughness_texture.texture : NULL;
+    const cgltf_texture *ocTex = mat->occlusion_texture.texture;
+    float metallicFactor = mat->has_pbr_metallic_roughness ? mat->pbr_metallic_roughness.metallic_factor : 1.0f;
+    float roughnessFactor = mat->has_pbr_metallic_roughness ? mat->pbr_metallic_roughness.roughness_factor : 1.0f;
+    float strength = ocTex ? mat->occlusion_texture.scale : 0.0f;
+    uint32_t mw = 0, mh = 0, ow = 0, oh = 0, x, y;
+    uint8_t *mr = decode_slot(data, mrTex ? mrTex->image : NULL, &mw, &mh);
+    uint8_t *oc = decode_slot(data, ocTex ? ocTex->image : NULL, &ow, &oh);
+    int c;
+
+    for (y = 0; y < H; y++)
+        for (x = 0; x < W; x++) {
+            uint32_t sx = x < w ? x : w - 1, sy = y < h ? y : h - 1;
+            uint8_t *t = rgba + ((size_t)y * W + x) * 4;
+            float roughness = roughnessFactor, metallic = metallicFactor, occlusion = 1.0f, share;
+
+            if (mr) {
+                const uint8_t *s = mr + ((size_t)(sy * mh / h) * mw + sx * mw / w) * 4;
+                roughness *= (float)s[1] / 255.0f;
+                metallic  *= (float)s[2] / 255.0f;
+            }
+            if (oc)
+                occlusion = 1.0f + strength * ((float)oc[((size_t)(sy * oh / h) * ow + sx * ow / w) * 4] / 255.0f - 1.0f);
+            share = 1.0f - metallic * (1.0f - roughness);
+            for (c = 0; c < 3; c++)
+                t[c] = (uint8_t)((float)t[c] * occlusion + 0.5f);
+            if (!shareKeepAlpha)
+                t[3] = (uint8_t)(share * 255.0f + 0.5f);
+        }
+    free(mr);
+    free(oc);
+}
+
+/* The composite of a MASK or BLEND material, as large as the base color image. The mirror weight is
+ * metallic * (1 - roughness), at least what a dielectric mirrors.
+ * MASK:  rgb = base color * occlusion * diffuse share; alpha = the mirror weight, at least 16, or 0 where cut.
+ * BLEND: rgb = base color * occlusion * diffuse share * alpha; alpha = the base color's alpha * the mirror weight. */
+static uint8_t *composite_pixels(const cgltf_data *data, const cgltf_material *mat, int metal, uint32_t *w, uint32_t *h)
+{
+    const cgltf_texture *mrTex = mat->has_pbr_metallic_roughness ? mat->pbr_metallic_roughness.metallic_roughness_texture.texture : NULL;
+    const cgltf_texture *ocTex = mat->occlusion_texture.texture;
+    float metallicFactor = mat->has_pbr_metallic_roughness ? mat->pbr_metallic_roughness.metallic_factor : 1.0f;
+    float roughnessFactor = mat->has_pbr_metallic_roughness ? mat->pbr_metallic_roughness.roughness_factor : 1.0f;
+    float alphaFactor = mat->has_pbr_metallic_roughness ? mat->pbr_metallic_roughness.base_color_factor[3] : 1.0f;
+    float strength = ocTex ? mat->occlusion_texture.scale : 0.0f;
+    uint32_t mw = 0, mh = 0, ow = 0, oh = 0, x, y;
+    uint8_t *out = decode_slot(data, slot_image(mat, SLOT_BASE_COLOR), w, h);
+    uint8_t *mr = decode_slot(data, mrTex ? mrTex->image : NULL, &mw, &mh);
+    uint8_t *oc = decode_slot(data, ocTex ? ocTex->image : NULL, &ow, &oh);
+    int c;
+
+    for (y = 0; y < *h; y++)
+        for (x = 0; x < *w; x++) {
+            uint8_t *t = out + ((size_t)y * *w + x) * 4;
+            float roughness = roughnessFactor, metallic = metallicFactor, occlusion = 1.0f, alpha = (float)t[3] / 255.0f;
+            float mirror, scale;
+
+            if (mr) {
+                const uint8_t *s = mr + ((size_t)(y * mh / *h) * mw + x * mw / *w) * 4;
+                roughness *= (float)s[1] / 255.0f;
+                metallic  *= (float)s[2] / 255.0f;
+            }
+            if (oc)
+                occlusion = 1.0f + strength * ((float)oc[((size_t)(y * oh / *h) * ow + x * ow / *w) * 4] / 255.0f - 1.0f);
+            mirror = metallic * (1.0f - roughness);
+            scale  = occlusion * (1.0f - mirror);
+            if (mat->alpha_mode == cgltf_alpha_mode_mask)
+                t[3] = alpha * alphaFactor >= mat->alpha_cutoff ? 255 : 0;
+            if (metal) {
+                /* The metal color: what the surface mirrors, a dielectric 0.04, a metal its base color. */
+                for (c = 0; c < 3; c++) {
+                    float f0 = 0.04f * 255.0f * (1.0f - metallic) + (float)t[c] * metallic;
+                    f0 *= (1.0f - roughness) * (mat->alpha_mode == cgltf_alpha_mode_mask ? 1.0f : alpha);
+                    t[c] = (uint8_t)(f0 + 0.5f);
+                }
+                if (mat->alpha_mode != cgltf_alpha_mode_mask)
+                    t[3] = 255;
+                continue;
+            }
+            for (c = 0; c < 3; c++)
+                t[c] = (uint8_t)((float)t[c] * scale + 0.5f);
+        }
+    free(mr);
+    free(oc);
+    return out;
+}
+
+/* Alpha 255 where the base color's alpha times the factor's reaches the cutoff, 0 elsewhere. */
+static void bake_mask(const cgltf_data *data, uint8_t *rgba, uint32_t W, uint32_t H, uint32_t w, uint32_t h, int emissive)
+{
+    float factor = maskMaterial->has_pbr_metallic_roughness ? maskMaterial->pbr_metallic_roughness.base_color_factor[3] : 1.0f;
+    uint32_t bw = 0, bh = 0, x, y;
+    uint8_t *base = emissive ? decode_slot(data, maskBase, &bw, &bh) : NULL;
+
+    for (y = 0; y < H; y++)
+        for (x = 0; x < W; x++) {
+            uint32_t sx = x < w ? x : w - 1, sy = y < h ? y : h - 1;
+            uint8_t *t = rgba + ((size_t)y * W + x) * 4;
+            float alpha = base ? (float)base[((size_t)(sy * bh / h) * bw + sx * bw / w) * 4 + 3] : emissive ? 255.0f : (float)t[3];
+
+            t[3] = alpha / 255.0f * factor >= maskMaterial->alpha_cutoff ? 255 : 0;
+        }
+    free(base);
+}
+
 static uint32_t get_texture(const cgltf_data *data, const cgltf_image *image)
 {
     char name[300];
@@ -510,13 +760,16 @@ static uint32_t get_texture(const cgltf_data *data, const cgltf_image *image)
     for (i = 0; i < textureCount; i++)
         if (textures[i].image == image)
             return i;
-    if (imageFormat == PVK_FORMAT_UNDEFINED)
-        die("the glTF file has a texture; name the image format of the textures with --image-format");
-    snprintf(name, sizeof(name), "%u (%s)", (unsigned)(image - data->images),
-             image->name ? image->name : image->uri && strncmp(image->uri, "data:", 5) ? image->uri : "no name");
-    bytes = image_bytes(image, name, &size);
-    src = decode_png(name, bytes, size, &w, &h);
-    free(bytes);
+    if (is_made(image)) {
+        snprintf(name, sizeof(name), "made for material %u", (unsigned)((image - madeImages) / MADE));
+        src = made_pixels(data, image, &w, &h);
+    } else {
+        snprintf(name, sizeof(name), "%u (%s)", (unsigned)(image - data->images),
+                 image->name ? image->name : image->uri && strncmp(image->uri, "data:", 5) ? image->uri : "no name");
+        bytes = image_bytes(image, name, &size);
+        src = decode_png(name, bytes, size, &w, &h);
+        free(bytes);
+    }
     if (w > 1024 || h > 1024)
         die("image %s is %ux%u; a GS texture is at most 1024 texels wide and high", name, (unsigned)w, (unsigned)h);
     while (W < w) W *= 2;
@@ -528,6 +781,12 @@ static uint32_t get_texture(const cgltf_data *data, const cgltf_image *image)
         for (x = 0; x < W; x++)
             memcpy(rgba + ((size_t)y * W + x) * 4, src + ((size_t)(y < h ? y : h - 1) * w + (x < w ? x : w - 1)) * 4, 4);
     free(src);
+    if ((image == reliefBase || image == reliefComposite) && reliefNormal)
+        bake_relief(data, rgba, W, H, w, h);
+    if (image == shareBase)
+        bake_share(data, rgba, W, H, w, h);
+    if (image == maskBase || image == maskEmissive)
+        bake_mask(data, rgba, W, H, w, h, image != maskBase);
 
     textures = realloc(textures, (textureCount + 1) * sizeof(Tex));
     if (!textures)
@@ -597,14 +856,13 @@ static uint32_t get_texture(const cgltf_data *data, const cgltf_image *image)
         break;
     }
     }
-    free(rgba);
+    tex->rgba = rgba;
     return textureCount++;
 }
 
 static int warned[4]; /* attributes left out, morph targets, cubic splines, texture coordinate sets */
 
 /* The textures of a glTF material, in the order of PvklMaterial's texture members. */
-enum { SLOT_BASE_COLOR, SLOT_METALLIC_ROUGHNESS, SLOT_NORMAL, SLOT_OCCLUSION, SLOT_EMISSIVE, SLOTS };
 
 static const cgltf_texture_view *slot_view(const cgltf_material *m, int slot)
 {
@@ -623,8 +881,16 @@ static const cgltf_image *slot_image(const cgltf_material *m, int slot)
     static const char *const names[SLOTS] = { "base color", "metallic-roughness", "normal", "occlusion", "emissive" };
     const cgltf_texture_view *v = m ? slot_view(m, slot) : NULL;
 
-    if (!v || !v->texture)
+    if (!v || !v->texture) {
+        /* A white stand-in, so the factors alone draw through the same passes. */
+        if (!m || !madeImages || !attributeFormat[PVKL_ATTRIBUTE_MATERIAL])
+            return NULL;
+        if (slot == SLOT_BASE_COLOR)
+            return &madeImages[material_number(m) * MADE];
+        if (slot == SLOT_EMISSIVE && (m->emissive_factor[0] > 0.0f || m->emissive_factor[1] > 0.0f || m->emissive_factor[2] > 0.0f))
+            return &madeImages[material_number(m) * MADE + 1];
         return NULL;
+    }
     if (!v->texture->image)
         die("material %s has a %s texture without a PNG image", m->name ? m->name : "without a name", names[slot]);
     if (v->texcoord != 0 && !warned[3]++)
@@ -632,9 +898,158 @@ static const cgltf_image *slot_image(const cgltf_material *m, int slot)
     return v->texture->image;
 }
 
+/* ---------------------------------------------------------------- textures read at the vertices */
+
+static void norm3(float *v)
+{
+    float l = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+
+    if (l > 1e-12f) {
+        v[0] /= l; v[1] /= l; v[2] /= l;
+    } else {
+        v[0] = 0.0f; v[1] = 0.0f; v[2] = 1.0f;
+    }
+}
+
+/* One texture of a material at a texture coordinate, bilinear and repeating: red, green, blue, 0 to 1. */
+static int slot_sample(const cgltf_data *data, const cgltf_material *m, int slot, float u, float v, float *out)
+{
+    const cgltf_image *image = slot_image(m, slot);
+    const Tex *t;
+    float x, y, fx, fy;
+    long x0, y0, W, H;
+    int c, k;
+
+    if (!image)
+        return 0;
+    t = &textures[get_texture(data, image)];
+    W = (long)t->rec.width; H = (long)t->rec.height;
+    x = u * (float)W - 0.5f; y = v * (float)H - 0.5f;
+    x0 = (long)floorf(x); y0 = (long)floorf(y);
+    fx = x - (float)x0; fy = y - (float)y0;
+    out[0] = out[1] = out[2] = 0.0f;
+    for (k = 0; k < 4; k++) {
+        long tx = ((x0 + (k & 1)) % W + W) % W, ty = ((y0 + (k >> 1)) % H + H) % H;
+        float w = (k & 1 ? fx : 1.0f - fx) * (k >> 1 ? fy : 1.0f - fy);
+        for (c = 0; c < 3; c++)
+            out[c] += w * (float)t->rgba[((size_t)ty * (size_t)W + (size_t)tx) * 4 + c] / 255.0f;
+    }
+    return 1;
+}
+
+/* A tangent per vertex from the triangles' texture coordinates: x, y, z and the bitangent's sign. */
+static float *make_tangents(uint32_t n, const float *P, const float *N, const float *UV, const uint32_t *indices, uint32_t count)
+{
+    float *tan = xalloc((size_t)n * 4 * sizeof(float)), *bit = xalloc((size_t)n * 3 * sizeof(float));
+    uint32_t i;
+    int c, k;
+
+    for (i = 0; i < count; i++) {
+        uint32_t v[3];
+        float e1[3], e2[3], du1, dv1, du2, dv2, det;
+
+        for (k = 0; k < 3; k++)
+            v[k] = indices ? indices[i * 3 + k] : i * 3 + k;
+        for (c = 0; c < 3; c++) {
+            e1[c] = P[v[1] * 3 + c] - P[v[0] * 3 + c];
+            e2[c] = P[v[2] * 3 + c] - P[v[0] * 3 + c];
+        }
+        du1 = UV[v[1] * 2] - UV[v[0] * 2]; dv1 = UV[v[1] * 2 + 1] - UV[v[0] * 2 + 1];
+        du2 = UV[v[2] * 2] - UV[v[0] * 2]; dv2 = UV[v[2] * 2 + 1] - UV[v[0] * 2 + 1];
+        det = du1 * dv2 - du2 * dv1;
+        if (fabsf(det) < 1e-20f)
+            continue;
+        for (k = 0; k < 3; k++)
+            for (c = 0; c < 3; c++) {
+                tan[v[k] * 4 + c] += (e1[c] * dv2 - e2[c] * dv1) / det;
+                bit[v[k] * 3 + c] += (e2[c] * du1 - e1[c] * du2) / det;
+            }
+    }
+    for (i = 0; i < n; i++) {
+        const float *nv = &N[i * 3];
+        float *t = &tan[i * 4], d = nv[0] * t[0] + nv[1] * t[1] + nv[2] * t[2], x[3];
+
+        for (c = 0; c < 3; c++)
+            t[c] -= nv[c] * d;
+        if (t[0] * t[0] + t[1] * t[1] + t[2] * t[2] < 1e-20f) { /* no texture direction: any vector across the normal */
+            t[0] = fabsf(nv[0]) < 0.9f ? 1.0f : 0.0f; t[1] = fabsf(nv[0]) < 0.9f ? 0.0f : 1.0f; t[2] = 0.0f;
+            d = nv[0] * t[0] + nv[1] * t[1] + nv[2] * t[2];
+            for (c = 0; c < 3; c++)
+                t[c] -= nv[c] * d;
+        }
+        norm3(t);
+        x[0] = nv[1] * t[2] - nv[2] * t[1]; x[1] = nv[2] * t[0] - nv[0] * t[2]; x[2] = nv[0] * t[1] - nv[1] * t[0];
+        t[3] = x[0] * bit[i * 3] + x[1] * bit[i * 3 + 1] + x[2] * bit[i * 3 + 2] < 0.0f ? -1.0f : 1.0f;
+    }
+    free(bit);
+    return tan;
+}
+
+/* PVKL_ATTRIBUTE_MATERIAL: the occlusion and metallic-roughness textures at each vertex. */
+static float *vertex_material(const cgltf_data *data, const cgltf_material *m, uint32_t n, const float *UV)
+{
+    float *out = xalloc((size_t)n * 3 * sizeof(float)), texel[3];
+    uint32_t i;
+
+    for (i = 0; i < n; i++) {
+        float u = UV ? UV[i * 2] : 0.0f, v = UV ? UV[i * 2 + 1] : 0.0f;
+
+        out[i * 3] = out[i * 3 + 1] = out[i * 3 + 2] = 1.0f;
+        if (UV && slot_sample(data, m, SLOT_OCCLUSION, u, v, texel))
+            out[i * 3] = texel[0];
+        if (UV && slot_sample(data, m, SLOT_METALLIC_ROUGHNESS, u, v, texel)) {
+            out[i * 3 + 1] = texel[1];
+            out[i * 3 + 2] = texel[2];
+        }
+    }
+    return out;
+}
+
+/* PVKL_ATTRIBUTE_NORMAL_TEXTURE: the normal texture at each vertex, turned into the mesh's space. */
+static float *vertex_normal_texture(const cgltf_data *data, const cgltf_material *m, uint32_t n, const float *P, const float *N,
+                                    const float *UV, const float *T, const uint32_t *indices, uint32_t indexCount, int triangles)
+{
+    float *out = xalloc((size_t)n * 3 * sizeof(float)), *made = NULL, texel[3];
+    float scale = m && m->normal_texture.texture ? m->normal_texture.scale : 1.0f;
+    uint32_t i;
+    int c;
+
+    if (!N)
+        die("the normal texture at each vertex needs a primitive with NORMAL");
+    memcpy(out, N, (size_t)n * 3 * sizeof(float));
+    if (!UV || !m || !slot_image(m, SLOT_NORMAL))
+        return out;
+    if (!T) {
+        if (!triangles)
+            return out;
+        T = made = make_tangents(n, P, N, UV, indices, indices ? indexCount / 3 : n / 3);
+    }
+    for (i = 0; i < n; i++) {
+        const float *nv = &N[i * 3], *tv = &T[i * 4];
+        float b[3], x, y, z;
+
+        slot_sample(data, m, SLOT_NORMAL, UV[i * 2], UV[i * 2 + 1], texel);
+        x = (texel[0] * 2.0f - 1.0f) * scale; y = (texel[1] * 2.0f - 1.0f) * scale; z = texel[2] * 2.0f - 1.0f;
+        b[0] = (nv[1] * tv[2] - nv[2] * tv[1]) * tv[3];
+        b[1] = (nv[2] * tv[0] - nv[0] * tv[2]) * tv[3];
+        b[2] = (nv[0] * tv[1] - nv[1] * tv[0]) * tv[3];
+        for (c = 0; c < 3; c++)
+            out[i * 3 + c] = tv[c] * x + b[c] * y + nv[c] * z;
+        norm3(&out[i * 3]);
+    }
+    free(made);
+    return out;
+}
+
 /* ---------------------------------------------------------------- meshes */
 
 static Buf vertexData, indexData;
+
+/* PvklMesh::roughness of the meshes emit_mesh() writes next. */
+static float meshRoughness = 1.0f;
+/* A primitive of triangles becomes up to this many meshes, by the roughness of its triangles. */
+#define ROUGHNESS_BANDS 3
+#define ROUGHNESS_ROUNDS 24
 
 /* The meshes one glTF primitive became; each node that carries the primitive gets a copy with its node and skin. */
 typedef struct Geometry {
@@ -739,6 +1154,7 @@ static void emit_mesh(Geometry *g, PvkPrimitiveTopology topology, float *const *
         n++;
     }
     m->attributeCount = n;
+    m->roughness = meshRoughness;
     if (indexCount) {
         m->indexCount = indexCount;
         m->firstIndex = (uint32_t)(indexData.n / 2);
@@ -866,36 +1282,78 @@ static int edge_triangle(const Strips *s, uint32_t a, uint32_t b, uint32_t trial
     return 0;
 }
 
-/* Walks a strip from triangle `first` entered at corner r, marking its triangles; returns its indices. */
-static uint32_t strip_walk(const Strips *s, uint32_t first, int r, uint32_t trial, uint32_t *out)
+/* Walks on from the strip's last two indices p, q, marking the triangles; n indices so far, out + n written.
+ * Triangle n - 2 of a strip is wound p, q, x when n is even and q, p, x when n is odd; `flip` swaps the two. */
+static uint32_t strip_grow(const Strips *s, uint32_t p, uint32_t q, uint32_t n, int flip, uint32_t trial, uint32_t *out)
 {
-    const uint32_t *v = s->indices + (size_t)first * 3;
-    uint32_t p = v[(r + 1) % 3], q = v[(r + 2) % 3], n = 3, next, x;
+    uint32_t next, x;
 
-    if (out) {
-        out[0] = v[r];
-        out[1] = p;
-        out[2] = q;
-    }
-    s->mark[first] = trial;
-    /* Triangle n - 2 of a strip is wound p, q, x when n is even and q, p, x when n is odd. */
-    while (n & 1 ? edge_triangle(s, q, p, trial, &next, &x) : edge_triangle(s, p, q, trial, &next, &x)) {
+    while ((n & 1) ^ flip ? edge_triangle(s, q, p, trial, &next, &x) : edge_triangle(s, p, q, trial, &next, &x)) {
+        uint32_t t, y;
+
         s->mark[next] = trial;
+        /* No triangle straight on past x, but one round the corner past p and x: p again turns the strip. */
+        if (!(((n + 1) & 1) ^ flip ? edge_triangle(s, x, q, trial, &t, &y) : edge_triangle(s, q, x, trial, &t, &y)) &&
+            (((n + 2) & 1) ^ flip ? edge_triangle(s, x, p, trial, &t, &y) : edge_triangle(s, p, x, trial, &t, &y))) {
+            if (out)
+                out[n] = p;
+            n++;
+        } else {
+            p = q;
+        }
         if (out)
             out[n] = x;
         n++;
-        p = q;
         q = x;
     }
     return n;
 }
 
-/* Turns a triangle list into one triangle strip with every triangle's winding kept: each strip is grown from
- * the first triangle left, and two strips are joined by repeated indices, which make triangles of no area. */
+/* A strip through triangle `first`, grown forward from corner r and backward, marking its triangles;
+ * returns its indices. `back` is scratch for two indices per triangle of the mesh, plus 4. */
+static uint32_t strip_walk(const Strips *s, uint32_t first, int r, uint32_t trial, uint32_t *out, uint32_t *back)
+{
+    const uint32_t *v = s->indices + (size_t)first * 3;
+    uint32_t a = v[r], p = v[(r + 1) % 3], q = v[(r + 2) % 3], m, n, i, lead;
+
+    s->mark[first] = trial;
+    /* Backward: the strip q, p, a read from its other end, so its windings are swapped. */
+    m = strip_grow(s, p, a, 3, 1, trial, back) - 3;
+    /* An odd count in front would swap the first triangle's winding: one repeated index sets it right. */
+    lead = m & 1;
+    if (out) {
+        for (i = 0; i < lead; i++)
+            out[i] = back[3 + m - 1];
+        for (i = 0; i < m; i++)
+            out[lead + i] = back[3 + m - 1 - i];
+        out[lead + m] = a;
+        out[lead + m + 1] = p;
+        out[lead + m + 2] = q;
+    }
+    n = strip_grow(s, p, q, lead + m + 3, 0, trial, out);
+    return n;
+}
+
+/* Triangles outside every strip that share an edge with triangle t. */
+static uint32_t strip_neighbors(const Strips *s, uint32_t t)
+{
+    const uint32_t *v = s->indices + (size_t)t * 3;
+    uint32_t count = 0, other, x;
+    int c;
+
+    for (c = 0; c < 3; c++)
+        count += (uint32_t)edge_triangle(s, v[(c + 1) % 3], v[c], UINT32_MAX, &other, &x);
+    return count;
+}
+
+/* Turns a triangle list into one triangle strip with every triangle's winding kept: each strip starts at the
+ * triangle left with the fewest neighbors, and two strips are joined by repeated indices, which make triangles
+ * of no area. */
 static uint32_t *stripify(const uint32_t *indices, uint32_t indexCount, uint32_t *stripCount)
 {
-    uint32_t triangles = indexCount / 3, t, count = 0, trial = 0;
-    uint32_t *out = xalloc(((size_t)triangles * 6 + 8) * 4), *strip = xalloc(((size_t)triangles + 2) * 4);
+    uint32_t triangles = indexCount / 3, t, count = 0, trial = 0, left = 0;
+    uint32_t *out = xalloc(((size_t)triangles * 6 + 8) * 4), *strip = xalloc(((size_t)triangles * 2 + 8) * 4);
+    uint32_t *back = xalloc(((size_t)triangles * 2 + 8) * 4);
     Strips s = { indices, xalloc(((size_t)triangles * 3 + 1) * sizeof(Edge)), 0, xalloc(((size_t)triangles + 1) * 4) };
     int c;
 
@@ -907,6 +1365,7 @@ static uint32_t *stripify(const uint32_t *indices, uint32_t indexCount, uint32_t
             s.mark[t] = UINT32_MAX; /* a triangle of no area is left out */
             continue;
         }
+        left++;
         for (c = 0; c < 3; c++) {
             s.edges[s.edgeCount].key = (uint64_t)v[c] << 32 | v[(c + 1) % 3];
             s.edges[s.edgeCount++].triangle = t;
@@ -914,20 +1373,25 @@ static uint32_t *stripify(const uint32_t *indices, uint32_t indexCount, uint32_t
     }
     qsort(s.edges, s.edgeCount, sizeof(Edge), by_edge);
 
-    for (t = 0; t < triangles; t++) {
-        uint32_t best = 0, n;
+    while (left) {
+        uint32_t start = 0, least = 4, best = 0, n, k;
         int corner = 0;
 
-        if (s.mark[t] == UINT32_MAX)
-            continue;
+        for (t = 0; t < triangles && least; t++)
+            if (s.mark[t] != UINT32_MAX && (k = strip_neighbors(&s, t)) < least) {
+                least = k;
+                start = t;
+            }
         for (c = 0; c < 3; c++) {
-            n = strip_walk(&s, t, c, ++trial, NULL);
+            n = strip_walk(&s, start, c, ++trial, NULL, back);
             if (n > best) {
                 best = n;
                 corner = c;
             }
         }
-        n = strip_walk(&s, t, corner, UINT32_MAX, strip);
+        n = strip_walk(&s, start, corner, UINT32_MAX, strip, back);
+        for (k = 0; k < n; k++)
+            left -= k >= 2 && strip[k] != strip[k - 1] && strip[k] != strip[k - 2] && strip[k - 1] != strip[k - 2];
         if (count) {
             /* The strip's first index lands on an even position, so its triangles keep their winding. */
             out[count] = out[count - 1];
@@ -939,7 +1403,7 @@ static uint32_t *stripify(const uint32_t *indices, uint32_t indexCount, uint32_t
         memcpy(out + count, strip, (size_t)n * 4);
         count += n;
     }
-    free(strip); free(s.edges); free(s.mark);
+    free(strip); free(back); free(s.edges); free(s.mark);
     *stripCount = count;
     return out;
 }
@@ -957,6 +1421,9 @@ static Geometry *get_geometry(const cgltf_data *data, const cgltf_primitive *pri
     };
     const cgltf_accessor *acc[PVKL_MAX_MESH_ATTRIBUTES] = { 0 };
     float *source[PVKL_MAX_MESH_ATTRIBUTES] = { 0 };
+    float roughnessFactor = 1.0f;
+    const cgltf_material *material = prim->material ? prim->material
+                                   : attributeFormat[PVKL_ATTRIBUTE_MATERIAL] ? &defaultMaterial : NULL;
     float lo[3] = { 0, 0, 0 }, hi[3] = { 0, 0, 0 };
     const cgltf_image *image;
     uint32_t *indices = NULL;
@@ -1001,8 +1468,6 @@ static Geometry *get_geometry(const cgltf_data *data, const cgltf_primitive *pri
                      at->name ? at->name : "no name");
             continue;
         }
-        if (!attributeFormat[a])
-            die("the glTF file has %s; name the attribute's format with %s", attributeInfo[a].gltfName, attributeInfo[a].option);
         acc[a] = at->data;
     }
     if (!acc[PVKL_ATTRIBUTE_POSITION])
@@ -1028,6 +1493,32 @@ static Geometry *get_geometry(const cgltf_data *data, const cgltf_primitive *pri
             lo[c] = !i || v < lo[c] ? v : lo[c];
             hi[c] = !i || v > hi[c] ? v : hi[c];
         }
+    /* A vertex holds the normal texture's direction, and the base color's texels take the relief. */
+    if (attributeFormat[PVKL_ATTRIBUTE_NORMAL_TEXTURE] && material && slot_image(material, SLOT_NORMAL)) {
+        reliefBase   = slot_image(material, SLOT_BASE_COLOR);
+        reliefNormal = slot_image(material, SLOT_NORMAL);
+        reliefScale  = material->normal_texture.scale;
+    } else {
+        reliefBase = reliefNormal = NULL;
+    }
+    /* A vertex holds the textures' values, and an opaque material's base color texels take them too. */
+    shareBase = maskBase = maskEmissive = NULL;
+    if (attributeFormat[PVKL_ATTRIBUTE_MATERIAL] && material && material->alpha_mode == cgltf_alpha_mode_mask) {
+        maskBase     = slot_image(material, SLOT_BASE_COLOR);
+        maskEmissive = slot_image(material, SLOT_EMISSIVE);
+        maskMaterial = material;
+    }
+    if (attributeFormat[PVKL_ATTRIBUTE_MATERIAL] && material) {
+        shareBase      = slot_image(material, SLOT_BASE_COLOR);
+        shareMaterial  = material;
+        shareKeepAlpha = material->alpha_mode != cgltf_alpha_mode_opaque;
+    }
+    reliefComposite = NULL;
+    if (attributeFormat[PVKL_ATTRIBUTE_MATERIAL] && material && material->alpha_mode != cgltf_alpha_mode_opaque)
+        reliefComposite = &madeImages[material_number(material) * MADE + 2];
+    /* A primitive without TEXCOORD_0 gets the coordinate 0, 0, which reads a stand-in's white texel. */
+    if (!source[PVKL_ATTRIBUTE_TEXCOORD] && attributeFormat[PVKL_ATTRIBUTE_TEXCOORD] && attributeFormat[PVKL_ATTRIBUTE_MATERIAL])
+        source[PVKL_ATTRIBUTE_TEXCOORD] = xalloc((size_t)n * 2 * sizeof(float));
     /* A widened texture's image fills only its top left part; the textures of a material share TEXCOORD_0. */
     if (source[PVKL_ATTRIBUTE_TEXCOORD]) {
         float sx = 1.0f, sy = 1.0f;
@@ -1038,8 +1529,13 @@ static Geometry *get_geometry(const cgltf_data *data, const cgltf_primitive *pri
             uint32_t index;
             float fx, fy;
 
-            if (!(image = slot_image(prim->material, slot)))
+            if (!(image = slot_image(material, slot)))
                 continue;
+            /* A MASK or BLEND material is drawn with its composite and metal color in two of its slots. */
+            if (slot == SLOT_METALLIC_ROUGHNESS && reliefComposite)
+                get_texture(data, reliefComposite);
+            if (slot == SLOT_OCCLUSION && reliefComposite)
+                get_texture(data, reliefComposite + 1);
             index = get_texture(data, image); /* may move `textures` */
             t = &textures[index].rec;
             fx = (float)t->sourceWidth / (float)t->width;
@@ -1047,7 +1543,7 @@ static Geometry *get_geometry(const cgltf_data *data, const cgltf_primitive *pri
             if (found && (fx != sx || fy != sy))
                 die("material %s: its PNGs fill different parts of their textures once widened to powers of two; "
                     "give the PNGs of one material the same width and height, or powers of two",
-                    prim->material->name ? prim->material->name : "without a name");
+                    material->name ? material->name : "without a name");
             sx = fx; sy = fy; found = 1;
         }
         for (i = 0; i < n; i++) {
@@ -1055,9 +1551,10 @@ static Geometry *get_geometry(const cgltf_data *data, const cgltf_primitive *pri
             source[PVKL_ATTRIBUTE_TEXCOORD][i * 2 + 1] *= sy;
         }
     }
-    if (prim->material && prim->material->normal_texture.texture && !acc[PVKL_ATTRIBUTE_TANGENT])
+    if (material && material->normal_texture.texture && !acc[PVKL_ATTRIBUTE_TANGENT] &&
+        !attributeFormat[PVKL_ATTRIBUTE_NORMAL_TEXTURE])
         warn("material %s has a normal texture and a primitive with the material has no TANGENT; tangents are not computed",
-             prim->material->name ? prim->material->name : "without a name");
+             material->name ? material->name : "without a name");
     if (source[PVKL_ATTRIBUTE_TEXCOORD] && attributeFormat[PVKL_ATTRIBUTE_TEXCOORD]->kind != KIND_FLOAT) {
         const Fmt *f = attributeFormat[PVKL_ATTRIBUTE_TEXCOORD];
         float least = f->kind == KIND_SNORM ? -1.0f : 0.0f;
@@ -1086,13 +1583,74 @@ static Geometry *get_geometry(const cgltf_data *data, const cgltf_primitive *pri
                 die("an index is %u and the primitive has %u vertices", (unsigned)indices[i], (unsigned)n);
         }
     }
+    if (attributeFormat[PVKL_ATTRIBUTE_MATERIAL])
+        source[PVKL_ATTRIBUTE_MATERIAL] = vertex_material(data, material, n, source[PVKL_ATTRIBUTE_TEXCOORD]);
+    if (attributeFormat[PVKL_ATTRIBUTE_NORMAL_TEXTURE] && source[PVKL_ATTRIBUTE_NORMAL])
+        source[PVKL_ATTRIBUTE_NORMAL_TEXTURE] =
+            vertex_normal_texture(data, material, n, source[PVKL_ATTRIBUTE_POSITION], source[PVKL_ATTRIBUTE_NORMAL],
+                                  source[PVKL_ATTRIBUTE_TEXCOORD], source[PVKL_ATTRIBUTE_TANGENT], indices, indexCount,
+                                  prim->type == cgltf_primitive_type_triangles);
 
+    {
+        const float *vm = source[PVKL_ATTRIBUTE_MATERIAL];
+        double sum = 0.0;
+
+        roughnessFactor = material && material->has_pbr_metallic_roughness
+                        ? material->pbr_metallic_roughness.roughness_factor : 1.0f;
+        for (i = 0; vm && i < n; i++)
+            sum += vm[i * 3 + 1];
+        meshRoughness = roughnessFactor * (vm && n ? (float)(sum / n) : 1.0f);
+    }
     if (indices && topology == PVK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST) {
-        uint32_t stripCount, *strip = stripify(indices, indexCount, &stripCount);
+        const float *vm = source[PVKL_ATTRIBUTE_MATERIAL];
+        uint32_t bands = vm ? ROUGHNESS_BANDS : 1, band, *part = xalloc(((size_t)indexCount + 3) * 4);
+        float *smooth = xalloc((size_t)n * sizeof(float)), *sums = xalloc((size_t)n * sizeof(float));
+        uint32_t *counts = xalloc((size_t)n * 4), round;
 
-        if (stripCount)
-            emit_near(g, PVK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, 0, source, strip, stripCount, n, lo, hi, 1);
-        free(strip);
+        /* The bands follow the roughness averaged over neighbors, so few strips are cut. */
+        for (i = 0; vm && i < n; i++)
+            smooth[i] = vm[i * 3 + 1];
+        for (round = 0; vm && round < ROUGHNESS_ROUNDS; round++) {
+            memset(sums, 0, (size_t)n * sizeof(float));
+            memset(counts, 0, (size_t)n * 4);
+            for (i = 0; i + 2 < indexCount; i += 3) {
+                float r = (smooth[indices[i]] + smooth[indices[i + 1]] + smooth[indices[i + 2]]) / 3.0f;
+                int c3;
+                for (c3 = 0; c3 < 3; c3++) {
+                    sums[indices[i + c3]] += r;
+                    counts[indices[i + c3]]++;
+                }
+            }
+            for (i = 0; i < n; i++)
+                if (counts[i])
+                    smooth[i] = sums[i] / (float)counts[i];
+        }
+
+        for (band = 0; band < bands; band++) {
+            uint32_t count = 0, stripCount, *strip;
+            double sum = 0.0;
+
+            for (i = 0; i + 2 < indexCount; i += 3) {
+                float r = vm ? roughnessFactor * (vm[indices[i] * 3 + 1] + vm[indices[i + 1] * 3 + 1] + vm[indices[i + 2] * 3 + 1]) / 3.0f
+                             : meshRoughness;
+                float s = vm ? roughnessFactor * (smooth[indices[i]] + smooth[indices[i + 1]] + smooth[indices[i + 2]]) / 3.0f : r;
+                uint32_t b = (uint32_t)(s * (float)bands);
+
+                if ((b < bands ? b : bands - 1) != band)
+                    continue;
+                memcpy(part + count, indices + i, 3 * 4);
+                count += 3;
+                sum += r;
+            }
+            if (!count)
+                continue;
+            meshRoughness = (float)(sum / (count / 3));
+            strip = stripify(part, count, &stripCount);
+            if (stripCount)
+                emit_near(g, PVK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, 0, source, strip, stripCount, n, lo, hi, 1);
+            free(strip);
+        }
+        free(part); free(smooth); free(sums); free(counts);
     } else if (indices && topology != PVK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) {
         emit_near(g, topology, corners, source, indices, indexCount, n, lo, hi, 0);
     } else if (n <= 65536) {
@@ -1212,10 +1770,9 @@ static void usage(void)
             "  --color FORMAT               R32G32B32A32_SFLOAT R16G16B16A16_UNORM R8G8B8A8_UNORM\n"
             "  --joints FORMAT              R16G16B16A16_USCALED R8G8B8A8_USCALED\n"
             "  --weights FORMAT             R32G32B32A32_SFLOAT R16G16B16A16_UNORM R8G8B8A8_UNORM\n"
-            "  --tangent FORMAT             R32G32B32A32_SFLOAT R16G16B16A16_SNORM R8G8B8A8_SNORM\n"
-            "  --image-format FORMAT        CT32 CT24 CT16 T8 T4\n"
+            "  --image-format FORMAT        T8 T4 CT32 CT24 CT16\n"
             "  --color-table-format FORMAT  CT32 CT16, with --image-format T8 or T4\n"
-            "An attribute or texture of the glTF file whose format is not named is an error.\n");
+            "An option left out takes the first format of its list.\n");
     exit(1);
 }
 
@@ -1236,7 +1793,7 @@ int main(int argc, char **argv)
         int attribute = -1, n;
 
         for (n = 0; n < PVKL_MAX_MESH_ATTRIBUTES; n++)
-            if (!strcmp(argv[a], attributeInfo[n].option))
+            if (attributeInfo[n].option && !strcmp(argv[a], attributeInfo[n].option))
                 attribute = n;
         if (attribute >= 0 || !strcmp(argv[a], "-o") || !strcmp(argv[a], "--image-format") ||
             !strcmp(argv[a], "--color-table-format")) {
@@ -1261,8 +1818,17 @@ int main(int argc, char **argv)
     }
     if (!input || !output)
         usage();
+    attributeFormat[PVKL_ATTRIBUTE_TANGENT]        = parse_vertex_format(PVKL_ATTRIBUTE_TANGENT, "R8G8B8A8_SNORM");
+    attributeFormat[PVKL_ATTRIBUTE_MATERIAL]       = parse_vertex_format(PVKL_ATTRIBUTE_MATERIAL, "R32G32B32_SFLOAT");
+    attributeFormat[PVKL_ATTRIBUTE_NORMAL_TEXTURE] = parse_vertex_format(PVKL_ATTRIBUTE_NORMAL_TEXTURE, "R32G32B32_SFLOAT");
+    /* An option left out: the largest vertex format; T8 textures, whose CT32 color table the material passes swap. */
+    for (a = 0; a < PVKL_MAX_MESH_ATTRIBUTES; a++)
+        if (!attributeFormat[a])
+            attributeFormat[a] = parse_vertex_format(a, attributeInfo[a].formats[0]);
+    if (imageFormat == PVK_FORMAT_UNDEFINED)
+        imageFormat = PVK_FORMAT_T8;
     if ((imageFormat == PVK_FORMAT_T8 || imageFormat == PVK_FORMAT_T4) && colorTableFormat == PVK_FORMAT_UNDEFINED)
-        die("--image-format T8 and T4 require a color table: name its format with --color-table-format");
+        colorTableFormat = PVK_FORMAT_CT32;
     if (imageFormat != PVK_FORMAT_T8 && imageFormat != PVK_FORMAT_T4 && colorTableFormat != PVK_FORMAT_UNDEFINED)
         die("--color-table-format goes with --image-format T8 or T4 only");
 
@@ -1278,6 +1844,14 @@ int main(int argc, char **argv)
         die("cannot read the buffers of %s", input);
     if (cgltf_validate(data) != cgltf_result_success)
         die("%s is not valid glTF 2.0", input);
+    madeData   = data;
+    madeImages = xalloc(((data->materials_count + 1) * MADE + 1) * sizeof(cgltf_image));
+    defaultMaterial.has_pbr_metallic_roughness = 1;
+    defaultMaterial.pbr_metallic_roughness.metallic_factor = defaultMaterial.pbr_metallic_roughness.roughness_factor = 1.0f;
+    for (k = 0; k < 4; k++)
+        defaultMaterial.pbr_metallic_roughness.base_color_factor[k] = 1.0f;
+    defaultMaterial.alpha_cutoff = 0.5f;
+
 
     /* Nodes, a parent before its children. */
     nodeOrder = xalloc(data->nodes_count * 4);
@@ -1311,7 +1885,9 @@ int main(int argc, char **argv)
                 *m = g->meshes[i];
                 m->node     = nodeOrder[k];
                 m->skin     = node->skin ? (uint32_t)(node->skin - data->skins) : PVKL_NONE;
-                m->material = prim->material ? (uint32_t)(prim->material - data->materials) : PVKL_NONE;
+                m->material = prim->material ? (uint32_t)(prim->material - data->materials)
+                            : attributeFormat[PVKL_ATTRIBUTE_MATERIAL] ? (uint32_t)data->materials_count : PVKL_NONE;
+                defaultUsed |= !prim->material && attributeFormat[PVKL_ATTRIBUTE_MATERIAL];
             }
         }
     }
@@ -1326,10 +1902,10 @@ int main(int argc, char **argv)
     header.meshCount  = meshCount;
     header.meshOffset = buf_add(&head, meshes, meshCount * sizeof(PvklMesh));
 
-    header.materialCount  = (uint32_t)data->materials_count;
+    header.materialCount  = (uint32_t)data->materials_count + (uint32_t)defaultUsed;
     header.materialOffset = (uint32_t)head.n;
-    for (k = 0; k < data->materials_count; k++) {
-        const cgltf_material *src = &data->materials[k];
+    for (k = 0; k < header.materialCount; k++) {
+        const cgltf_material *src = numbered_material((uint32_t)k);
         uint32_t slots[SLOTS];
         PvklMaterial m;
         int slot;
@@ -1338,7 +1914,12 @@ int main(int argc, char **argv)
             const cgltf_image *image = slot_image(src, slot);
             slots[slot] = image ? get_texture(data, image) : PVKL_NONE;
         }
+        if (attributeFormat[PVKL_ATTRIBUTE_MATERIAL] && src->alpha_mode != cgltf_alpha_mode_opaque) {
+            slots[SLOT_METALLIC_ROUGHNESS] = get_texture(data, &madeImages[k * MADE + 2]);
+            slots[SLOT_OCCLUSION]          = get_texture(data, &madeImages[k * MADE + 3]);
+        }
         memset(&m, 0, sizeof(m));
+        copy_name(m.name, src->name);
         m.baseColorFactor[0] = m.baseColorFactor[1] = m.baseColorFactor[2] = m.baseColorFactor[3] = 1.0f;
         m.metallicFactor = m.roughnessFactor = 1.0f;
         if (src->has_pbr_metallic_roughness) {

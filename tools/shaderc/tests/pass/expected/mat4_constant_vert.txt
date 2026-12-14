@@ -1,7 +1,7 @@
 name = mat4_constant.vert
 entryPoint = main
 stage = vertex
-codeWords = 224
+codeWords = 324
 convertWord = 98
 clamps =
 inputLocations = 0
@@ -159,5 +159,60 @@ mat4_constant_vert_xyz:
          NOP                                      xgkick        VI04
          NOP[E]                                   NOP
          NOP                                      NOP
+mat4_constant_vert_clip:
+; depth clip: a pipeline with depthClipEnable branches here from the culling code's first pair
+         sub.w         VF23,VF00,VF00             isubiu        VI11,VI11,1                ; ADC off; one vertex closer to a triangle
+         abs.xy        VF21,VF20                  NOP                                      ; |x|, |y| of gl_Position
+         addaw.xy      ACC,VF00,VF20w             NOP                                      ; ACC = w
+         msubw.x       VF24,VF21,VF01w            NOP                                      ; w - |x| * guard band factor
+         msubw.y       VF24,VF21,VF02w            NOP                                      ; w - |y| * guard band factor
+         subz.w        VF24,VF20,VF20z            NOP                                      ; w - z
+         miniy.x       VF24,VF24,VF24y            NOP
+         miniw.x       VF24,VF24,VF24w            NOP
+         minix.z       VF22,VF20,VF24x            ibne          VI11,VI00,mat4_constant_vert_cshift ; the vertex's margin, with z; triangle not complete yet
+         NOP                                      ilw.y         VI08,3(VI00)               ; delay slot: 1 for a fan, 0x20 to cull by winding
+         sub.xy        VF20,VF26,VF25             iadd          VI11,VI12,VI00             ; P1 - P0; vertices to the next triangle
+         sub.xy        VF21,VF22,VF25             lq            VF24,1(VI01)               ; P2 - P0; batch header, z = winding sign
+         opmula.xyz    ACC,VF20,VF21              NOP
+         opmsub.xyz    VF20,VF21,VF20             NOP                                      ; z = signed area
+         mul.z         VF20,VF20,VF24             lq            VF21,3(VI00)               ; area * sign, negative = cull; cull context
+         NOP                                      iaddiu        VI13,VI00,0x20             ; MAC flags land 4 cycles later; z negative flag
+         NOP                                      iand          VI13,VI13,VI08             ; 0 unless the pipeline culls by winding
+         NOP                                      NOP
+         NOP                                      NOP
+         mulx.z        VF24,VF24,VF21             fmand         VI13,VI13                  ; next triangle's sign; sign flag of z
+         NOP                                      sq            VF24,1(VI01)
+         mini.z        VF21,VF25,VF26             iaddiu        VI08,VI00,0x20             ; the smaller margin of P0 and P1
+         mini.z        VF21,VF21,VF22             NOP                                      ; and of this vertex: negative = a vertex outside
+         add.z         VF21,VF21,VF00             NOP                                      ; MINI sets no flags: + 0 does
+         NOP                                      NOP
+         NOP                                      NOP
+         NOP                                      NOP
+         NOP                                      NOP
+         NOP                                      fmand         VI08,VI08                  ; sign flag of z
+         NOP                                      iadd          VI13,VI13,VI08             ; culled or outside
+         NOP                                      NOP                                      ; the branch reads VI after one instruction
+         NOP                                      ibeq          VI13,VI00,mat4_constant_vert_cshift ; inside and front facing: draw
+         NOP                                      ilw.w         VI13,3(VI00)               ; delay slot: ADC bit
+         NOP                                      NOP
+         NOP                                      mfir.w        VF23,VI13                  ; ADC on: the GS keeps the vertex but draws nothing
+mat4_constant_vert_cshift:
+         NOP                                      ilw.y         VI08,3(VI00)
+         NOP                                      iaddiu        VI13,VI00,1
+         NOP                                      iand          VI08,VI08,VI13             ; 1 for a fan
+         NOP                                      isubiu        VI13,VI11,2                ; 0 at the batch's first vertex
+         NOP                                      ibeq          VI08,VI00,mat4_constant_vert_cp0 ; not a fan: P0 <- P1
+         NOP                                      NOP                                      ; branch delay slot
+         NOP                                      ibne          VI13,VI00,mat4_constant_vert_cp1 ; a fan's P0 stays its hub
+         NOP                                      NOP                                      ; branch delay slot
+         NOP                                      move.xyz      VF25,VF22                  ; the hub, with its margin
+         NOP                                      b             mat4_constant_vert_cp1
+         NOP                                      NOP                                      ; branch delay slot
+mat4_constant_vert_cp0:
+         NOP                                      move.xyz      VF25,VF26
+mat4_constant_vert_cp1:
+         NOP                                      move.xyz      VF26,VF22                  ; P1 <- this vertex
+         NOP                                      b             mat4_constant_vert_xyz     ; back to the XYZ2 store
+         NOP                                      NOP                                      ; branch delay slot
 		.align 4
 mat4_constant_vert_CodeEnd:

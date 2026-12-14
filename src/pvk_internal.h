@@ -204,6 +204,7 @@ struct PvkDevice_T {
     PvkSwapchain swapchain;   /* the one swapchain, or NULL: pvk_queue_wait_idle drains its flips */
     PvkPhysicalDeviceFeatures features;
     PvkPhysicalDeviceLineRasterizationFeatures lineFeatures; /* turned on at pvkCreateDevice */
+    int depthClipEnable;      /* PvkPhysicalDeviceDepthClipEnableFeatures::depthClipEnable, turned on there too */
     PvkPhysicalDeviceMeshShaderFeaturesEXT meshFeatures;        /* turned on at pvkCreateDevice */
     uint32_t vramCount;      /* taken VRAM ranges, sorted by start: swapchain framebuffers and type 1 allocations */
     struct PvkVramRange vram[PVK_MAX_VRAM_ALLOCATIONS];
@@ -498,6 +499,7 @@ struct PvkPipeline_T {
     int      strip;           /* a triangle strip: the winding flips every triangle */
     float    cullSign;        /* VU1 culls a triangle when its signed area * cullSign < 0; 0 = no culling */
     int      cullAll;         /* FRONT_AND_BACK on triangles: draws are skipped */
+    int      depthClip;       /* depthClipEnable on triangles: the program runs its depth clip code */
     u64      prim;            /* GS PRIM value for the GIF tag; CTXT = zmsk */
     PvkFormat depthFormat;    /* depth attachment it draws with, or UNDEFINED */
     PvkFormat stencilFormat;  /* stencil attachment it draws with (the color image's format), or UNDEFINED */

@@ -54,6 +54,8 @@ typedef enum PvkStructureType {
     PVK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO                  = 29,         /**< PvkComputePipelineCreateInfo. */
     PVK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2                    = 1000059000, /**< PvkPhysicalDeviceFeatures2. */
     PVK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2                  = 1000059001, /**< PvkPhysicalDeviceProperties2. */
+    PVK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES    = 1000102000, /**< PvkPhysicalDeviceDepthClipEnableFeatures. */
+    PVK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO = 1000102001, /**< PvkPipelineRasterizationDepthClipStateCreateInfo. */
     PVK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES   = 1000259000, /**< PvkPhysicalDeviceLineRasterizationFeatures. */
     PVK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO = 1000259001, /**< PvkPipelineRasterizationLineStateCreateInfo. */
     PVK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_PROPERTIES = 1000259002, /**< PvkPhysicalDeviceLineRasterizationProperties. */
@@ -389,8 +391,9 @@ typedef struct PvkPhysicalDeviceFeatures {
  * @brief The features, with a pNext chain for the feature structs of their own.
  *
  * pvkGetPhysicalDeviceFeatures2() fills features and every struct it knows in
- * the chain (PvkPhysicalDeviceLineRasterizationFeatures and
- * PvkPhysicalDeviceMeshShaderFeaturesEXT). In PvkDeviceCreateInfo::pNext the
+ * the chain (PvkPhysicalDeviceLineRasterizationFeatures,
+ * PvkPhysicalDeviceMeshShaderFeaturesEXT and
+ * PvkPhysicalDeviceDepthClipEnableFeatures). In PvkDeviceCreateInfo::pNext the
  * struct names the features to turn on, in place of
  * PvkDeviceCreateInfo::enabledFeatures, which must then be NULL.
  */
@@ -470,6 +473,24 @@ typedef struct PvkPhysicalDeviceMeshShaderFeaturesEXT {
     uint32_t         primitiveFragmentShadingRateMeshShader; /**< Nonzero: a mesh shader may set a primitive's shading rate. */
     uint32_t         meshShaderQueries;                      /**< Nonzero: queries that count mesh primitives and task and mesh shader invocations. */
 } PvkPhysicalDeviceMeshShaderFeaturesEXT;
+
+/**
+ * @brief Whether a pipeline may turn depth clipping on.
+ *
+ * Read with pvkGetPhysicalDeviceFeatures2() and turned on by chaining the
+ * struct to PvkDeviceCreateInfo::pNext; a pipeline may only set
+ * PvkPipelineRasterizationDepthClipStateCreateInfo::depthClipEnable when the
+ * feature is on.
+ *
+ * | Feature | Value | Where it comes from |
+ * | --- | --- | --- |
+ * | depthClipEnable | 1 | VU1 tests each vertex's gl_Position and sets the ADC bit of a triangle's XYZ2 |
+ */
+typedef struct PvkPhysicalDeviceDepthClipEnableFeatures {
+    PvkStructureType sType;           /**< PVK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES. */
+    void            *pNext;           /**< NULL or the next struct of the chain. */
+    uint32_t         depthClipEnable; /**< Nonzero: PvkPipelineRasterizationDepthClipStateCreateInfo::depthClipEnable. */
+} PvkPhysicalDeviceDepthClipEnableFeatures;
 
 /**
  * @brief Limits of mesh shading, read with pvkGetPhysicalDeviceProperties2().
@@ -643,7 +664,7 @@ typedef struct PvkDeviceQueueCreateInfo {
 /** @brief Parameters for pvkCreateDevice(). */
 typedef struct PvkDeviceCreateInfo {
     PvkStructureType                sType;                /**< PVK_STRUCTURE_TYPE_DEVICE_CREATE_INFO. */
-    const void                     *pNext;                /**< NULL, or a chain of the feature structs to turn on: PvkPhysicalDeviceFeatures2, PvkPhysicalDeviceLineRasterizationFeatures, PvkPhysicalDeviceMeshShaderFeaturesEXT. */
+    const void                     *pNext;                /**< NULL, or a chain of the feature structs to turn on: PvkPhysicalDeviceFeatures2, PvkPhysicalDeviceLineRasterizationFeatures, PvkPhysicalDeviceMeshShaderFeaturesEXT, PvkPhysicalDeviceDepthClipEnableFeatures. */
     uint32_t                        queueCreateInfoCount; /**< Number of entries in queueCreateInfos, at least 1. */
     const PvkDeviceQueueCreateInfo *queueCreateInfos;     /**< The queue families to create queues of, each family once. */
     const PvkPhysicalDeviceFeatures *enabledFeatures;     /**< Features to turn on, or NULL for none; NULL when pNext holds a PvkPhysicalDeviceFeatures2. */
@@ -1723,6 +1744,8 @@ typedef struct PvkShaderCode {
     uint32_t        vu1EpilogueWord;       /**< Vertex: word offset in the microcode of the first instruction pair behind the shader body; a tessellation pipeline writes a call of the control program there. */
     uint32_t        vu1NextWord;           /**< Vertex: word offset of the pair that moves on to the next vertex. */
     uint32_t        vu1KickWord;           /**< Vertex: word offset of the pair that XGKICKs the batch. */
+    uint32_t        vu1CullWord;           /**< Vertex and tessellation evaluation: word offset of the culling code's first pair; a pipeline with depthClipEnable writes a branch to vu1ClipWord there. */
+    uint32_t        vu1ClipWord;           /**< Vertex and tessellation evaluation: word offset of the depth clip code, which lies behind the XGKICK. */
     uint32_t        tessOutputVertices;    /**< Tessellation control: layout(vertices = n), the control points of the patch it writes. */
     uint32_t        tessBaseAddress;       /**< Tessellation control: lowest VU1 data memory qword the control program keeps data in; a batch's vertices stay below it. */
     uint32_t        tessInputs;            /**< Tessellation control: the vertex shader outputs it reads: bit 0 the vec4, bit 1 the vec2, bit 2 the float. */
@@ -1735,7 +1758,7 @@ typedef struct PvkShaderCode {
 /** @brief The first word of a .pvs file: "PVS1". */
 #define PVK_PVS_MAGIC   0x31535650u
 /** @brief The .pvs layout version PvkPvsHeader describes. */
-#define PVK_PVS_VERSION 5u
+#define PVK_PVS_VERSION 6u
 
 /** @brief One specialization constant of a vertex shader in a .pvs file. */
 typedef struct PvkPvsSpecConstant {
@@ -1805,6 +1828,8 @@ typedef struct PvkPvsHeader {
     uint32_t epilogueWord;           /**< PvkShaderCode::vu1EpilogueWord. */
     uint32_t nextWord;               /**< PvkShaderCode::vu1NextWord. */
     uint32_t kickWord;               /**< PvkShaderCode::vu1KickWord. */
+    uint32_t cullWord;               /**< PvkShaderCode::vu1CullWord. */
+    uint32_t clipWord;               /**< PvkShaderCode::vu1ClipWord. */
     uint32_t tessOutputVertices;     /**< PvkShaderCode::tessOutputVertices. */
     uint32_t tessBaseAddress;        /**< PvkShaderCode::tessBaseAddress. */
     uint32_t tessInputs;             /**< PvkShaderCode::tessInputs. */
@@ -2141,6 +2166,35 @@ typedef struct PvkPipelineRasterizationPolygonStateCreateInfo {
 } PvkPipelineRasterizationPolygonStateCreateInfo;
 
 /**
+ * @brief Depth clipping of a pipeline, chained to PvkPipelineRasterizationStateCreateInfo::pNext.
+ *
+ * Without the struct, or with depthClipEnable 0, VU1 sends every triangle to
+ * the GS. A vertex behind the camera has a negative w, the divide by w
+ * mirrors the vertex to the opposite side of the screen, and the GS fills
+ * the triangle between the mirrored vertex and the others across the
+ * picture.
+ *
+ * With depthClipEnable nonzero VU1 tests gl_Position of each vertex before
+ * the divide, and sets the ADC bit of the XYZ2 that completes a triangle
+ * with a vertex outside, so the GS draws nothing of that triangle. A vertex
+ * is outside when z is below 0 or above w, or when the vertex's window
+ * position is beyond the GS's coordinates, which reach from 1024 pixels
+ * before the attachment's left and top edge to 3071 pixels behind.
+ *
+ * depthClipEnable needs its feature turned on at pvkCreateDevice() (see
+ * PvkPhysicalDeviceDepthClipEnableFeatures). Only triangle topologies are
+ * tested; points, lines and sprites ignore the struct. A strip's and a fan's
+ * shared vertices are followed per batch, and culling applies to the
+ * triangles that are left. pvkCreateGraphicsPipelines() fails with
+ * PVK_ERROR_FEATURE_NOT_PRESENT for a mesh pipeline with depthClipEnable.
+ */
+typedef struct PvkPipelineRasterizationDepthClipStateCreateInfo {
+    PvkStructureType sType;           /**< PVK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO. */
+    const void      *pNext;           /**< NULL or the next struct of the chain. */
+    uint32_t         depthClipEnable; /**< Nonzero to drop a triangle with a vertex outside. */
+} PvkPipelineRasterizationDepthClipStateCreateInfo;
+
+/**
  * @brief Culling and line drawing.
  *
  * sType set and the rest zero means no culling, counter-clockwise front faces
@@ -2153,7 +2207,7 @@ typedef struct PvkPipelineRasterizationPolygonStateCreateInfo {
  */
 typedef struct PvkPipelineRasterizationStateCreateInfo {
     PvkStructureType sType; /**< PVK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO. */
-    const void  *pNext;     /**< NULL, or a chain of PvkPipelineRasterizationLineStateCreateInfo and PvkPipelineRasterizationPolygonStateCreateInfo. */
+    const void  *pNext;     /**< NULL, or a chain of PvkPipelineRasterizationLineStateCreateInfo, PvkPipelineRasterizationPolygonStateCreateInfo and PvkPipelineRasterizationDepthClipStateCreateInfo. */
     PvkCullMode  cullMode;  /**< Triangles to discard. */
     PvkFrontFace frontFace; /**< Winding of a front-facing triangle. */
 } PvkPipelineRasterizationStateCreateInfo;
@@ -2386,8 +2440,10 @@ void      pvkDestroyShaderModule(PvkDevice device, PvkShaderModule module);
  * PvkCompareOp) and the blend factors must fit the GS equation (see
  * PvkPipelineColorBlendAttachmentState), and colorWriteMask may hold only
  * PvkColorComponentFlagBits. rasterization needs its sType, and a line
- * rasterization mode chained to it needs its feature turned on at
- * pvkCreateDevice() (see PvkPipelineRasterizationLineStateCreateInfo). A vertex shader of more than 2044 VU1
+ * rasterization mode or a depthClipEnable chained to it needs its feature
+ * turned on at pvkCreateDevice() (see
+ * PvkPipelineRasterizationLineStateCreateInfo and
+ * PvkPipelineRasterizationDepthClipStateCreateInfo). A vertex shader of more than 2044 VU1
  * instructions is rejected with PVK_ERROR_INVALID_SHADER: the last 4 of
  * VU1's 2048 hold the frame routine. The states listed in dynamicState
  * are read from the command buffer instead (see PvkDynamicState). Every
@@ -4071,15 +4127,15 @@ PvkResult pvklGenerateMipmaps(PvklImage *image, uint32_t mipLevels, PvkBufferIma
 #define PVKL_MODEL_MAGIC 0x4D4B5650u
 
 /** @brief The model file layout version PvklModelHeader describes. */
-#define PVKL_MODEL_VERSION 2
+#define PVKL_MODEL_VERSION 5
 
 /** @brief Value of an index that names nothing: a mesh without a material or a skin, a material without a texture, a node without a parent. */
 #define PVKL_NONE 0xFFFFFFFFu
 
 /** @brief Most vertex attributes of a PvklMesh: one of each PvklAttribute. */
-#define PVKL_MAX_MESH_ATTRIBUTES 7
+#define PVKL_MAX_MESH_ATTRIBUTES 9
 
-/** @brief Size of the buffer a node's or a clip's name is kept in: a longer glTF name is cut to PVKL_MAX_NAME - 1 characters. */
+/** @brief Size of the buffer a material's, a node's or a clip's name is kept in: a longer glTF name is cut to PVKL_MAX_NAME - 1 characters. */
 #define PVKL_MAX_NAME 32
 
 /** @brief A vertex attribute of a model; the value is the shader input location of the attribute. */
@@ -4090,7 +4146,9 @@ typedef enum PvklAttribute {
     PVKL_ATTRIBUTE_COLOR    = 3, /**< glTF COLOR_0: red, green, blue, alpha; alpha is 1 when the glTF color has 3 components. */
     PVKL_ATTRIBUTE_JOINTS   = 4, /**< glTF JOINTS_0: 4 indices into PvklSkin's joints. */
     PVKL_ATTRIBUTE_WEIGHTS  = 5, /**< glTF WEIGHTS_0: the weight of each of the 4 joints; the 4 weights add up to 1. */
-    PVKL_ATTRIBUTE_TANGENT  = 6  /**< glTF TANGENT: the tangent's x, y, z, a unit vector, and w, 1 or -1: the bitangent is cross(normal, tangent) times w. */
+    PVKL_ATTRIBUTE_TANGENT  = 6, /**< glTF TANGENT: the tangent's x, y, z, a unit vector, and w, 1 or -1: the bitangent is cross(normal, tangent) times w. */
+    PVKL_ATTRIBUTE_MATERIAL = 7, /**< No glTF attribute: the material's textures read at the vertex. x: red of the occlusion texture; y: green of the metallic-roughness texture, the roughness; z: blue of the metallic-roughness texture, the metallic value. 0 to 1, without the material's factors; 1 for a texture the material lacks. */
+    PVKL_ATTRIBUTE_NORMAL_TEXTURE = 8 /**< No glTF attribute: the material's normal texture read at the vertex, scaled by the texture's scale and turned into the mesh's space: 3 components, a unit vector. The vertex's normal when the material has no normal texture. */
 } PvklAttribute;
 
 /**
@@ -4122,6 +4180,7 @@ typedef struct PvklMesh {
     uint32_t                vertexOffsets[PVKL_MAX_MESH_ATTRIBUTES]; /**< Byte offset of binding n in PvklModel::vertexBuffer, a multiple of 16. */
     float                   positionScale[3];  /**< See the table above. */
     float                   positionOffset[3]; /**< See the table above. */
+    float                   roughness;         /**< Mean roughness of the mesh's triangles, the texture times the factor. */
 } PvklMesh;
 
 /** @brief A glTF material's alphaMode: what the alpha of the base color stands for. */
@@ -4149,8 +4208,10 @@ typedef enum PvklAlphaMode {
  * | emissiveFactor, emissiveTexture | @c emissiveFactor, @c emissiveTexture | 0, 0, 0 |
  * | alphaMode, alphaCutoff | @c alphaMode, @c alphaCutoff | PVKL_ALPHA_MODE_OPAQUE, 0.5 |
  * | doubleSided | @c doubleSided | 0 |
+ * | name | @c name | Empty |
  */
 typedef struct PvklMaterial {
+    char          name[PVKL_MAX_NAME];      /**< The glTF name, zero terminated; empty for a material without one. */
     float         baseColorFactor[4];       /**< Red, green, blue, alpha, 0 to 1; multiplied with the base color texture's texel. */
     float         metallicFactor;           /**< 0 to 1; multiplied with the blue of the metallic-roughness texture's texel. */
     float         roughnessFactor;          /**< 0 to 1; multiplied with the green of the metallic-roughness texture's texel. */
@@ -4164,7 +4225,7 @@ typedef struct PvklMaterial {
     float         emissiveFactor[3];        /**< Red, green, blue; multiplied with the emissive texture's texel. */
     PvklAlphaMode alphaMode;                /**< What the alpha of the base color stands for. */
     float         alphaCutoff;              /**< With PVKL_ALPHA_MODE_MASK: the alpha below which a pixel is not drawn, 0 to 1. */
-    uint32_t      doubleSided;              /**< 1: both faces are drawn, PVK_CULL_MODE_NONE; 0: back faces are culled. */
+    uint32_t      doubleSided;              /**< 1: both faces are drawn; 0: back faces are culled. */
 } PvklMaterial;
 
 /** @brief A glTF node: a place in the model's hierarchy that meshes hang on and that skins use as joints. Part of the model file. */
@@ -4283,6 +4344,10 @@ typedef struct PvklTexture {
     PvkDeviceMemory stagingMemory;     /**< EE RAM of @c staging. */
     PvkBuffer       colorTableStaging; /**< The color table in EE RAM until pvklFreeModelStaging(). */
     PvkDeviceMemory colorTableStagingMemory; /**< EE RAM of @c colorTableStaging. */
+    PvkImage        mirrorTables[3];   /**< Three more color tables, of red, green and blue. For the base color texture of a material with PVKL_ALPHA_MODE_OPAQUE, read by PVKL_MATERIAL_PASS_MIRROR: the alpha of a color is 1 minus what the surface mirrors of the channel. For the metal color texture of a material with PVKL_ALPHA_MODE_MASK or PVKL_ALPHA_MODE_BLEND, read by PVKL_MATERIAL_PASS_METAL: the alpha is what the surface mirrors of the channel. NULL for any other texture and for a color table that is not PVK_FORMAT_CT32. */
+    PvkDeviceMemory mirrorTableMemory[3];  /**< GS VRAM of @c mirrorTables. */
+    PvkBuffer       mirrorTableStaging[3]; /**< The mirror color tables in EE RAM until pvklFreeModelStaging(). */
+    PvkDeviceMemory mirrorTableStagingMemory[3]; /**< EE RAM of @c mirrorTableStaging. */
 } PvklTexture;
 
 /** @brief A model read by pvklLoadModel(): the vertex buffer, index buffer and textures of a model file, and the file's meshes, materials, nodes, skins and clips. */
@@ -4311,11 +4376,27 @@ typedef struct PvklModel {
  * @brief Reads a model file written by tools/meshc and creates the model's vertex buffer, index buffer and textures.
  *
  * tools/meshc runs on the PC and writes the file from a glTF 2.0 file
- * (.gltf or .glb). Each option of tools/meshc names one format; a glTF
- * file that has the attribute or a texture, with the option missing, is
- * not converted.
+ * (.gltf or .glb). Each option of tools/meshc names one format. An option
+ * left out takes the first format of its row. For a vertex attribute the
+ * first format is the largest, which holds any value of the attribute; a
+ * smaller format saves EE RAM. For the textures the first format is
+ * PVK_FORMAT_T8 with a PVK_FORMAT_CT32 color table, the color table
+ * pvklCreateMaterialSet() needs to mirror an environment.
  *
- * | Option of tools/meshc | Names | Formats the option takes |
+ * tools/meshc converts tangents and every material without an option:
+ * no option switches a part of the material on or off.
+ *
+ * | Part of the glTF file | What tools/meshc writes |
+ * | --- | --- |
+ * | The occlusion and metallic-roughness textures | PVKL_ATTRIBUTE_MATERIAL at every vertex, PVK_FORMAT_R32G32B32_SFLOAT. The base color texture also takes the textures per texel: red, green and blue times the occlusion and, for an opaque material, alpha = 1 - metallic * (1 - roughness) |
+ * | TANGENT of a primitive | PVKL_ATTRIBUTE_TANGENT at every vertex, PVK_FORMAT_R8G8B8A8_SNORM |
+ * | The normal texture | PVKL_ATTRIBUTE_NORMAL_TEXTURE at every vertex of a primitive with NORMAL, PVK_FORMAT_R32G32B32_SFLOAT. The base color texture of a material with a normal texture also takes the normal texture's relief: a texel in a groove is darkened and a texel on a ridge brightened |
+ * | Roughness | A primitive of triangles becomes up to three meshes, each of the triangles in one third of the roughness range, so a draw can blur the environment by PvklMesh::roughness |
+ * | Alpha mode MASK or BLEND | The metallic-roughness texture is replaced by a composite and the occlusion texture by a metal color: the composite's red, green and blue are the base color times the occlusion and the diffuse share; the metal color's are what the surface mirrors, the base color for a metal and 0.04 for a dielectric, times 1 - roughness. For MASK the alpha of both is 1, or 0 where the cutoff drops the texel; for BLEND the composite's alpha is the base color's alpha and the metal color is multiplied by that alpha |
+ * | A primitive without a material | glTF's default material, written after the file's materials |
+ * | A missing base color texture, or a missing emissive texture with an emissive factor | A white texture in its place; a primitive without TEXCOORD_0 gets the coordinate 0, 0 |
+ *
+ * | Option of tools/meshc | Names | Formats the option takes, the default first |
  * | --- | --- | --- |
  * | \--position | Vertex format of PVKL_ATTRIBUTE_POSITION | PVK_FORMAT_R32G32B32_SFLOAT, PVK_FORMAT_R16G16B16_SNORM, PVK_FORMAT_R16G16B16_UNORM, PVK_FORMAT_R8G8B8_SNORM, PVK_FORMAT_R8G8B8_UNORM |
  * | \--normal | Vertex format of PVKL_ATTRIBUTE_NORMAL | PVK_FORMAT_R32G32B32_SFLOAT, PVK_FORMAT_R16G16B16_SNORM, PVK_FORMAT_R8G8B8_SNORM |
@@ -4323,8 +4404,7 @@ typedef struct PvklModel {
  * | \--color | Vertex format of PVKL_ATTRIBUTE_COLOR | PVK_FORMAT_R32G32B32A32_SFLOAT, PVK_FORMAT_R16G16B16A16_UNORM, PVK_FORMAT_R8G8B8A8_UNORM |
  * | \--joints | Vertex format of PVKL_ATTRIBUTE_JOINTS | PVK_FORMAT_R16G16B16A16_USCALED, PVK_FORMAT_R8G8B8A8_USCALED |
  * | \--weights | Vertex format of PVKL_ATTRIBUTE_WEIGHTS | PVK_FORMAT_R32G32B32A32_SFLOAT, PVK_FORMAT_R16G16B16A16_UNORM, PVK_FORMAT_R8G8B8A8_UNORM |
- * | \--tangent | Vertex format of PVKL_ATTRIBUTE_TANGENT | PVK_FORMAT_R32G32B32A32_SFLOAT, PVK_FORMAT_R16G16B16A16_SNORM, PVK_FORMAT_R8G8B8A8_SNORM |
- * | \--image-format | Image format of every texture | PVK_FORMAT_CT32, PVK_FORMAT_CT24, PVK_FORMAT_CT16, PVK_FORMAT_T8, PVK_FORMAT_T4 |
+ * | \--image-format | Image format of every texture | PVK_FORMAT_T8, PVK_FORMAT_T4, PVK_FORMAT_CT32, PVK_FORMAT_CT24, PVK_FORMAT_CT16 |
  * | \--color-table-format | Color table format of every texture, with image format PVK_FORMAT_T8 or PVK_FORMAT_T4 | PVK_FORMAT_CT32, PVK_FORMAT_CT16 |
  *
  * A format is written without PVK_FORMAT_. The texels of each image format
@@ -4344,7 +4424,7 @@ typedef struct PvklModel {
  * | A PNG whose width or height is not a power of two from 8 to 1024 | The texture is widened to the next power of two, the added texels repeat the PNG's last column and row, and the texture coordinates of the meshes with that texture are scaled to the PNG's part. A PNG above 1024 is not converted |
  * | A material whose PNGs fill different parts of their textures once widened | Not converted: the textures of a material are read with one texture coordinate |
  * | A texture that reads TEXCOORD_1 or higher | Read with TEXCOORD_0; tools/meshc prints a warning |
- * | A material with a normal texture on a primitive without TANGENT | Converted without PVKL_ATTRIBUTE_TANGENT; tools/meshc computes no tangents and prints a warning |
+ * | A material with a normal texture on a primitive without TANGENT | Converted without PVKL_ATTRIBUTE_TANGENT; tools/meshc computes the tangents PVKL_ATTRIBUTE_NORMAL_TEXTURE needs from the triangles |
  * | A skin of more than PVK_MAX_UNIFORM_BYTES / 64 joints | Not converted: the joint matrices of a skin go to VU1 in one uniform buffer |
  * | A JPEG texture, a primitive of mode LINE_LOOP, compressed vertices | Not converted |
  * | Other attributes, material extensions (KHR_materials_*, KHR_texture_transform), morph targets, cameras, lights | Left out |
@@ -4405,6 +4485,357 @@ void pvklFreeModelStaging(PvklModel *model);
  * A NULL @p model or one already freed is ignored.
  */
 void pvklFreeModel(PvklModel *model);
+
+/**
+ * @brief Finds the material of a model by its glTF name.
+ *
+ * The name is compared with PvklMaterial::name, upper and lower case
+ * apart. A glTF name longer than PVKL_MAX_NAME - 1 characters is found by
+ * its first PVKL_MAX_NAME - 1 characters. Of several materials with one
+ * name, the lowest index is returned.
+ *
+ * @param model A model read by pvklLoadModel().
+ * @param name The glTF name of the material, zero terminated.
+ * @return The index into PvklModel::materials, which PvklMesh::material
+ *         and pvklCreateMaterialSet() take; PVKL_NONE for a NULL argument
+ *         or when no material has the name.
+ */
+uint32_t pvklFindMaterial(const PvklModel *model, const char *name);
+
+/** @brief One texture of a PvklMaterial. */
+typedef enum PvklMaterialTexture {
+    PVKL_MATERIAL_TEXTURE_BASE_COLOR         = 0, /**< PvklMaterial::baseColorTexture. */
+    PVKL_MATERIAL_TEXTURE_METALLIC_ROUGHNESS = 1, /**< PvklMaterial::metallicRoughnessTexture. */
+    PVKL_MATERIAL_TEXTURE_NORMAL             = 2, /**< PvklMaterial::normalTexture. */
+    PVKL_MATERIAL_TEXTURE_OCCLUSION          = 3, /**< PvklMaterial::occlusionTexture. */
+    PVKL_MATERIAL_TEXTURE_EMISSIVE           = 4  /**< PvklMaterial::emissiveTexture. */
+} PvklMaterialTexture;
+
+/** @brief Number of PvklMaterialTexture values. */
+#define PVKL_MATERIAL_TEXTURE_COUNT 5
+
+/** @brief Binding of a material set that holds the material's PvklMaterialFactors: a PVK_DESCRIPTOR_TYPE_UNIFORM_BUFFER of the vertex stage. */
+#define PVKL_MATERIAL_BINDING_FACTORS 5
+
+/** @brief Binding of a material set that holds the application's PvklMaterialFrame: a PVK_DESCRIPTOR_TYPE_UNIFORM_BUFFER of the vertex stage. */
+#define PVKL_MATERIAL_BINDING_FRAME 6
+
+/** @brief Binding of a material set that holds the environment, a sphere map the application renders: a PVK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER. */
+#define PVKL_MATERIAL_BINDING_ENVIRONMENT 7
+
+/**
+ * @brief A material's factors as a shader's uniform block reads them: 48 bytes.
+ *
+ * | Member | GLSL member of the block |
+ * | --- | --- |
+ * | @c baseColorFactor | vec4 |
+ * | @c emissiveFactor | vec3 |
+ * | @c metallicFactor, @c roughnessFactor, @c normalScale, @c occlusionStrength, @c alphaCutoff | float each, in this order |
+ */
+typedef struct PvklMaterialFactors {
+    float baseColorFactor[4]; /**< PvklMaterial::baseColorFactor. */
+    float emissiveFactor[3];  /**< PvklMaterial::emissiveFactor. */
+    float metallicFactor;     /**< PvklMaterial::metallicFactor. */
+    float roughnessFactor;    /**< PvklMaterial::roughnessFactor. */
+    float normalScale;        /**< PvklMaterial::normalScale. */
+    float occlusionStrength;  /**< PvklMaterial::occlusionStrength. */
+    float alphaCutoff;        /**< PvklMaterial::alphaCutoff. */
+} PvklMaterialFactors;
+
+/** @brief Descriptor sets pvklCreateMaterialSet() makes of a material with an environment: one for the material and one per color channel. */
+#define PVKL_MATERIAL_SET_COUNT 4
+
+/**
+ * @brief Parameters for pvklCreateMaterialSet().
+ *
+ * The environment is a texture the application renders every frame: what
+ * surrounds the mesh, as a sphere map seen from the mesh. The image is
+ * square, PVK_FORMAT_CT32, created with
+ * PVK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT and PVK_IMAGE_USAGE_SAMPLED_BIT.
+ *
+ * | Part of the sphere map | Contents |
+ * | --- | --- |
+ * | The texel at (s, u), each -1 to 1 with u up, inside the circle s * s + u * u < 1 | The color seen from the mesh in the direction (2 * s * nz, 2 * u * nz, 2 * nz * nz - 1) of the camera's space, where nz is the square root of 1 - s * s - u * u. The center is the direction to the camera, +z; the rim is the direction away from the camera |
+ * | Each mip level | The same surroundings, rendered by the application into that level. A rough mesh mirrors a small level, which the GS stretches into a blurred image |
+ */
+typedef struct PvklMaterialSetCreateInfo {
+    PvkPhysicalDevice      physicalDevice; /**< The device's physical device; its memory types are searched for the factors' EE RAM. */
+    PvkDescriptorPool      descriptorPool; /**< Pool the sets are allocated from. */
+    PvkDescriptorSetLayout setLayout;      /**< Layout of the sets, with the bindings pvklCreateMaterialSet() lists. */
+    PvkSampler             sampler;        /**< Sampler written with every texture of the material. */
+    PvkDescriptorBufferInfo frame;         /**< The application's PvklMaterialFrame, written at PVKL_MATERIAL_BINDING_FRAME; a NULL buffer leaves the binding unwritten. */
+    PvkImageView           environment;    /**< A view of every level of the environment the material mirrors; NULL makes one set with PVKL_MATERIAL_BINDING_ENVIRONMENT unwritten. */
+    uint32_t               environmentLevels; /**< With @c environment: mip levels of the view, at least 1. */
+    float                  roughness;      /**< With @c environment: PvklMesh::roughness of the mesh the sets draw, which picks the environment's level. */
+    float                  distance;       /**< With @c environment: distance from the camera to the mesh, above 0; the GS picks a level from the distance, which the sampler takes back out. */
+} PvklMaterialSetCreateInfo;
+
+/** @brief The descriptor sets made by pvklCreateMaterialSet(). */
+typedef struct PvklMaterialSet {
+    PvkDescriptorSet sets[PVKL_MATERIAL_SET_COUNT]; /**< The sets, for pvkCmdBindDescriptorSets(). [0] holds the material and the environment. [1], [2] and [3] are made with an environment: the material with the PvklTexture::mirrorTables of red, green and blue. */
+    uint32_t         setCount;      /**< Sets made: PVKL_MATERIAL_SET_COUNT with an environment, 1 without. */
+    PvkBuffer        factors;       /**< A uniform buffer of one PvklMaterialFactors in EE RAM, written into every set. */
+    PvkDeviceMemory  factorsMemory; /**< EE RAM of @c factors. */
+    PvkSampler       environmentSampler; /**< The sampler of the environment; NULL without an environment. */
+} PvklMaterialSet;
+/**
+ * @brief Allocates a material's descriptor sets and writes the material's textures and factors, the frame block and the environment into them.
+ *
+ * | Binding of PvklMaterialSetCreateInfo::setLayout | Descriptor type | What is written |
+ * | --- | --- | --- |
+ * | A PvklMaterialTexture value, 0 to 4 | PVK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER | That texture's image view, its color table and PvklMaterialSetCreateInfo::sampler. In sets 1 to 3 the color table of one texture is PvklTexture::mirrorTables of red, green and blue: the base color texture of a material with PVKL_ALPHA_MODE_OPAQUE, the metal color texture, at PVKL_MATERIAL_TEXTURE_OCCLUSION, of the other alpha modes. Left unwritten when the material has no such texture |
+ * | PVKL_MATERIAL_BINDING_FACTORS | PVK_DESCRIPTOR_TYPE_UNIFORM_BUFFER | A new uniform buffer that holds one PvklMaterialFactors with the material's values |
+ * | PVKL_MATERIAL_BINDING_FRAME | PVK_DESCRIPTOR_TYPE_UNIFORM_BUFFER | PvklMaterialSetCreateInfo::frame |
+ * | PVKL_MATERIAL_BINDING_ENVIRONMENT | PVK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER | In set 0: PvklMaterialSetCreateInfo::environment and a new sampler, linear between levels, clamped to the edge, mipLodBias PvklMaterialSetCreateInfo::roughness times the last level minus log2 of PvklMaterialSetCreateInfo::distance |
+ *
+ * PvklMaterialDraw::set names the set each draw of pvklGetMaterialDraws()
+ * binds.
+ *
+ * A draw reads one texture, GS TEX0: the fragment module of the draw's
+ * pipeline names the binding the draw samples.
+ *
+ * @param model    A model read by pvklLoadModel().
+ * @param material Index into PvklModel::materials.
+ * @param info     The pool, the layout, the sampler, the frame block and the environment.
+ * @param[out] set Filled in on success; zeroed on failure. The buffer and the sampler are released with pvklDestroyMaterialSet().
+ * @return PVK_SUCCESS; PVK_ERROR_VALIDATION_FAILED for a NULL argument, a
+ *         @p material that is no index into PvklModel::materials, an
+ *         environment with a distance of 0 or less or with no levels, or
+ *         an environment and a material whose base color texture, or
+ *         metal color texture for PVKL_ALPHA_MODE_MASK and
+ *         PVKL_ALPHA_MODE_BLEND, has no PvklTexture::mirrorTables;
+ *         PVK_ERROR_OUT_OF_HOST_MEMORY; or the result of
+ *         pvkAllocateDescriptorSets(). The reason is printed.
+ */
+PvkResult pvklCreateMaterialSet(const PvklModel *model, uint32_t material, const PvklMaterialSetCreateInfo *info,
+                                PvklMaterialSet *set);
+
+/**
+ * @brief Destroys the uniform buffer and the sampler of the sets made by pvklCreateMaterialSet(), frees the buffer's memory and zeroes the structure.
+ *
+ * The descriptor set is freed with its pool. No submitted command buffer
+ * that draws with the set may still be running. A NULL @p set is ignored.
+ *
+ * @param device The device.
+ * @param set    The set.
+ */
+void pvklDestroyMaterialSet(PvkDevice device, PvklMaterialSet *set);
+
+/**
+ * @brief The passes that draw a mesh with its whole material.
+ *
+ * The GS reads one texture per draw and runs no program per pixel, so the
+ * material is the sum of several draws of the mesh. Each pass has a vertex
+ * shader from pvklCreateMaterialShaders(), which weighs the pass per vertex
+ * on VU1; the GS multiplies the pass's texture by that weight and blends.
+ *
+ * | Pass | Texture, PvklMaterialFragment | PvklAttribute locations read | Blend: source, destination factor, op | Depth |
+ * | --- | --- | --- | --- | --- |
+ * | ENVIRONMENT | The environment, ENVIRONMENT | POSITION, NORMAL_TEXTURE | None | Compare LESS, written |
+ * | MIRROR | Base color with a mirror color table, BASE_COLOR | POSITION, TEXCOORD, MATERIAL, NORMAL_TEXTURE | ZERO, ONE_MINUS_SRC_ALPHA, ADD | Compare LESS_OR_EQUAL |
+ * | DIFFUSE | Base color, BASE_COLOR | POSITION, TEXCOORD, MATERIAL, NORMAL_TEXTURE | SRC_ALPHA, ONE, ADD | Compare LESS_OR_EQUAL |
+ * | EMISSIVE | Emissive, EMISSIVE | POSITION, TEXCOORD | ONE, ONE, ADD | Compare LESS_OR_EQUAL |
+ *
+ * A material with PVKL_ALPHA_MODE_OPAQUE and an environment is drawn with
+ * the four passes above, in that order, MIRROR once per color channel.
+ * ENVIRONMENT draws the environment in the direction the surface mirrors,
+ * as is. MIRROR multiplies the pixel by what the surface mirrors: the base
+ * color times the mirror share for a metal, and Schlick's Fresnel term,
+ * cut by roughness and occlusion, for a dielectric. The GS multiplies a
+ * color by an alpha only, so MIRROR is drawn three times, each with a
+ * colorWriteMask of one of red, green and blue and the set of
+ * PvklMaterialSet::sets whose base color texture has the mirror color
+ * table of that channel. DIFFUSE adds the base color lit by
+ * PvklMaterialFrame::irradiance and the sun of PvklMaterialFrame; the lit
+ * color is cut at twice white. EMISSIVE adds the light the surface gives
+ * off.
+ *
+ * pvklLoadModel() makes the mirror color tables, PvklTexture::mirrorTables,
+ * of the base color texture of an opaque material, and of the metal color
+ * texture of a MASK or BLEND material, whose color table is
+ * PVK_FORMAT_CT32. The alpha of a base color texel written by tools/meshc
+ * is the diffuse share, 1 - metallic * (1 - roughness), so roughness and
+ * metallic split MIRROR and DIFFUSE per pixel.
+ *
+ * A draw's sampler picks the level of the environment: a mesh mirrors the
+ * level that PvklMesh::roughness times the last level names, so a rough
+ * mesh mirrors a blurred environment.
+ *
+ * The other alpha modes use two more passes. LIT reads POSITION,
+ * TEXCOORD, MATERIAL and NORMAL_TEXTURE; METAL reads POSITION and
+ * TEXCOORD. pvklGetMaterialDraws() lists the draws of a material with
+ * their state.
+ *
+ * | Alpha mode | Draws with an environment, in order: pass, fragment, blend (source, destination factor), depth |
+ * | --- | --- |
+ * | PVKL_ALPHA_MODE_MASK | DIFFUSE with COMPOSITE_MASK, no blend, compare LESS, written. Once per color channel, compare LESS_OR_EQUAL: METAL with METAL, alpha alone written, then ENVIRONMENT with ENVIRONMENT, DST_ALPHA, ONE. EMISSIVE with EMISSIVE_MASK, ONE, ONE, compare LESS_OR_EQUAL |
+ * | PVKL_ALPHA_MODE_BLEND | After every mesh of the other alpha modes, without depth writes and with compare LESS_OR_EQUAL: LIT with COMPOSITE, SRC_ALPHA, ONE_MINUS_SRC_ALPHA; once per color channel, METAL with METAL, alpha alone written, then ENVIRONMENT with ENVIRONMENT, DST_ALPHA, ONE; EMISSIVE with EMISSIVE, ONE, ONE |
+ *
+ * METAL binds the set of PvklMaterialSet::sets whose metal color texture
+ * has the mirror color table of one channel and writes that table's
+ * alpha, what the surface mirrors of the channel, into the framebuffer's
+ * alpha; the alpha is 0 where a MASK material is cut away. ENVIRONMENT
+ * then adds the environment times that alpha, with a colorWriteMask of
+ * the channel and set 0. The swapchain image keeps an alpha for the pair:
+ * PVK_FORMAT_CT32.
+ *
+ * The composite and the metal color are the textures tools/meshc writes
+ * in place of a MASK or BLEND material's metallic-roughness and occlusion
+ * textures. The composite's red, green
+ * and blue are the base color times the occlusion and the diffuse share.
+ * The metal color's red, green and blue are what the surface mirrors: the
+ * base color for a metal, 0.04 for a dielectric, times 1 - roughness.
+ * The mirror color tables multiply the metal color by baseColorFactor
+ * and, for PVKL_ALPHA_MODE_BLEND, by baseColorFactor's alpha.
+ *
+ * The ENVIRONMENT, MIRROR, DIFFUSE and LIT vertex shaders have
+ * specialization constant 1, a float that multiplies the normal: 1, the
+ * default, for front faces; -1 for the back faces of a material with
+ * PvklMaterial::doubleSided, which are drawn first by pipelines with
+ * PVK_CULL_MODE_FRONT_BIT.
+ *
+ * For PVKL_ALPHA_MODE_MASK the alpha of the composite, metal color and
+ * emissive texels is 1 where the base color's alpha times
+ * baseColorFactor's reaches the cutoff and 0 elsewhere; COMPOSITE_MASK
+ * discards a fragment whose alpha is below 1/32, METAL_MASK and
+ * EMISSIVE_MASK below a half. For PVKL_ALPHA_MODE_BLEND the composite's
+ * alpha is the base color's alpha and the metal color is multiplied by
+ * that alpha; LIT multiplies the alpha by baseColorFactor's alpha.
+ *
+ * Every pass reads a set made by pvklCreateMaterialSet(): the
+ * PvklMaterialFrame at PVKL_MATERIAL_BINDING_FRAME, the PvklMaterialFactors
+ * at PVKL_MATERIAL_BINDING_FACTORS, and the texture at the binding the
+ * fragment module names.
+ */
+typedef enum PvklMaterialPass {
+    PVKL_MATERIAL_PASS_ENVIRONMENT = 0, /**< The environment in the direction the surface mirrors, opaque. */
+    PVKL_MATERIAL_PASS_MIRROR   = 1, /**< One color channel of the pixel times what the surface mirrors of that channel. */
+    PVKL_MATERIAL_PASS_DIFFUSE  = 2, /**< The base color lit by the environment's irradiance and the sun. */
+    PVKL_MATERIAL_PASS_EMISSIVE = 3, /**< The light the surface gives off. */
+    PVKL_MATERIAL_PASS_LIT      = 4, /**< The composite lit by the environment's irradiance and the sun, its alpha times baseColorFactor's, for alpha mode BLEND. */
+    PVKL_MATERIAL_PASS_METAL    = 5  /**< One color channel of what the surface mirrors, as the framebuffer's alpha, for alpha modes MASK and BLEND. */
+} PvklMaterialPass;
+
+/** @brief Number of PvklMaterialPass values. */
+#define PVKL_MATERIAL_PASS_COUNT 6
+
+/** @brief The fragment modules of pvklCreateMaterialShaders(): each multiplies one texture of a material set by the vertex color. */
+typedef enum PvklMaterialFragment {
+    PVKL_MATERIAL_FRAGMENT_BASE_COLOR      = 0, /**< Samples binding PVKL_MATERIAL_TEXTURE_BASE_COLOR. */
+    PVKL_MATERIAL_FRAGMENT_EMISSIVE        = 1, /**< Samples binding PVKL_MATERIAL_TEXTURE_EMISSIVE. */
+    PVKL_MATERIAL_FRAGMENT_ENVIRONMENT     = 2, /**< Samples binding PVKL_MATERIAL_BINDING_ENVIRONMENT. */
+    PVKL_MATERIAL_FRAGMENT_COMPOSITE       = 3, /**< Samples binding PVKL_MATERIAL_TEXTURE_METALLIC_ROUGHNESS, the composite of a MASK or BLEND material. */
+    PVKL_MATERIAL_FRAGMENT_COMPOSITE_MASK  = 4, /**< COMPOSITE, discarding a fragment whose alpha is below 1/32. */
+    PVKL_MATERIAL_FRAGMENT_EMISSIVE_MASK   = 5, /**< EMISSIVE, discarding a fragment whose alpha is below a half. */
+    PVKL_MATERIAL_FRAGMENT_METAL           = 6, /**< Samples binding PVKL_MATERIAL_TEXTURE_OCCLUSION, the metal color of a MASK or BLEND material. */
+    PVKL_MATERIAL_FRAGMENT_METAL_MASK      = 7  /**< METAL, discarding a fragment whose alpha is below a half. */
+} PvklMaterialFragment;
+
+/** @brief Number of PvklMaterialFragment values. */
+#define PVKL_MATERIAL_FRAGMENT_COUNT 8
+
+/**
+ * @brief The uniform block the material vertex shaders read at PVKL_MATERIAL_BINDING_FRAME.
+ *
+ * Matrices are column-major: element [column * 4 + row]. The directions are
+ * in the mesh's space, so one block serves a mesh until the mesh turns.
+ */
+typedef struct PvklMaterialFrame {
+    float mvp[16];        /**< Projection times view times model. */
+    float model[16];      /**< A rotation and a translation: turns the mesh's directions into the camera's. */
+    float irradiance[16]; /**< The environment's light on a surface facing n: irradiance times (n, 1) is red, green, blue. */
+    float eye[4];         /**< x, y, z: the unit direction to the camera; w: what a dielectric mirrors head on, 0.04. */
+    float sun[4];         /**< x, y, z: the unit direction to the sun, a directional light. */
+    float sunLight[4];    /**< Red, green, blue: the sun's light on a surface facing the sun, 1 for white, added to the light of @c irradiance; 0 for no sun. An environment texture holds no color above white, so a sun brighter than white is given here. */
+} PvklMaterialFrame;
+
+/** @brief Most draws pvklGetMaterialDraws() lists for one material, with or without an environment. */
+#define PVKL_MAX_MATERIAL_DRAWS 8
+
+/** @brief One draw of a mesh, listed by pvklGetMaterialDraws(): a material pass and the pipeline state the material's alpha mode gives the pass. */
+typedef struct PvklMaterialDraw {
+    PvklMaterialPass       pass;                /**< Index of the vertex module of pvklCreateMaterialShaders(). */
+    PvklMaterialFragment   fragment;            /**< Index of the fragment module of pvklCreateMaterialShaders(). */
+    uint32_t               blendEnable;         /**< PvkPipelineColorBlendAttachmentState::blendEnable. */
+    PvkBlendFactor         srcColorBlendFactor; /**< PvkPipelineColorBlendAttachmentState::srcColorBlendFactor; the blend op is PVK_BLEND_OP_ADD. */
+    PvkBlendFactor         dstColorBlendFactor; /**< PvkPipelineColorBlendAttachmentState::dstColorBlendFactor. */
+    PvkColorComponentFlags colorWriteMask;      /**< PvkPipelineColorBlendAttachmentState::colorWriteMask. */
+    uint32_t               depthWriteEnable;    /**< Depth write of the pipeline; the depth test is on. */
+    PvkCompareOp           depthCompareOp;      /**< Depth compare of the pipeline. */
+    uint32_t               set;                 /**< Index into PvklMaterialSet::sets of the set the draw binds. */
+    uint32_t               locationCount;       /**< Vertex attributes the pass reads. */
+    uint32_t               locations[4];        /**< The PvklAttribute location of each. */
+} PvklMaterialDraw;
+
+/**
+ * @brief Lists the draws of a mesh with a material, in order.
+ *
+ * With an environment the draws are those PvklMaterialPass lists for the
+ * material's PvklAlphaMode; PvklMaterialDraw::set names the set of
+ * PvklMaterialSet::sets each binds.
+ *
+ * Without an environment nothing is mirrored and every draw binds
+ * PvklMaterialSet::sets[0]: the whole surface, metal too, is the surface's
+ * color times the light of PvklMaterialFrame, which the application fills
+ * with its own light.
+ *
+ * | Alpha mode | Draws without an environment, in order: pass, fragment, blend (source, destination factor), depth |
+ * | --- | --- |
+ * | PVKL_ALPHA_MODE_OPAQUE | DIFFUSE with BASE_COLOR, no blend, compare LESS, written. EMISSIVE with EMISSIVE, ONE, ONE, compare LESS_OR_EQUAL |
+ * | PVKL_ALPHA_MODE_MASK | DIFFUSE with COMPOSITE_MASK, no blend, compare LESS, written. DIFFUSE with METAL_MASK, ONE, ONE, compare LESS_OR_EQUAL. EMISSIVE with EMISSIVE_MASK, ONE, ONE, compare LESS_OR_EQUAL |
+ * | PVKL_ALPHA_MODE_BLEND | Without depth writes and with compare LESS_OR_EQUAL: LIT with COMPOSITE, SRC_ALPHA, ONE_MINUS_SRC_ALPHA; DIFFUSE with METAL, ONE, ONE; EMISSIVE with EMISSIVE, ONE, ONE |
+ *
+ * A material
+ * without an emissive texture has no PVKL_MATERIAL_PASS_EMISSIVE draw. The
+ * meshes with PVKL_ALPHA_MODE_BLEND are drawn after every other mesh. For
+ * a material with PvklMaterial::doubleSided the draws are recorded twice:
+ * the back faces first, then the front faces.
+ *
+ * @param material A material of a model read by pvklLoadModel().
+ * @param environment The environment of the material's sets, PvklMaterialSetCreateInfo::environment; NULL for none.
+ * @param[in,out] drawCount With @p draws NULL, set to the number of draws.
+ *        Otherwise the elements in @p draws on entry and the draws written
+ *        on return.
+ * @param[out] draws The draws, or NULL; PVKL_MAX_MATERIAL_DRAWS elements hold every material's.
+ */
+void pvklGetMaterialDraws(const PvklMaterial *material, PvkImageView environment, uint32_t *drawCount,
+                          PvklMaterialDraw *draws);
+
+/**
+ * @brief Computes PvklMaterialFrame::irradiance from the texels of an environment.
+ *
+ * The texels are one level of the environment's sphere map, read back
+ * with pvkCmdCopyImageToBuffer(): @p size rows of @p size
+ * PVK_FORMAT_CT32 texels. The light on a surface facing n is the mean of
+ * the texels inside the sphere map's circle plus twice their mean along
+ * each axis, each texel weighted by the solid angle the texel covers. The
+ * matrix is in the camera's space; PvklMaterialFrame::irradiance is this
+ * matrix times the mesh's rotation.
+ *
+ * @param texels @p size * @p size texels of 4 bytes: red, green, blue, alpha.
+ * @param size Width and height of the level in texels, above 0.
+ * @param[out] irradiance 16 floats, column-major: the matrix times (n, 1) is red, green, blue, 1 for white.
+ */
+void pvklGetEnvironmentIrradiance(const void *texels, uint32_t size, float *irradiance);
+
+/**
+ * @brief Creates the shader modules of the material passes from the programs built into the library.
+ *
+ * @param device The device.
+ * @param[out] vertex PVKL_MATERIAL_PASS_COUNT modules, indexed by PvklMaterialPass; all NULL on failure.
+ * @param[out] fragment PVKL_MATERIAL_FRAGMENT_COUNT modules, indexed by PvklMaterialFragment; all NULL on failure.
+ * @return PVK_SUCCESS, PVK_ERROR_VALIDATION_FAILED for a NULL argument, or the error of pvkCreateShaderModule().
+ */
+PvkResult pvklCreateMaterialShaders(PvkDevice device, PvkShaderModule *vertex, PvkShaderModule *fragment);
+
+/**
+ * @brief Destroys the shader modules of pvklCreateMaterialShaders() and sets them to NULL.
+ *
+ * @param device The device.
+ * @param vertex The PVKL_MATERIAL_PASS_COUNT vertex modules.
+ * @param fragment The PVKL_MATERIAL_FRAGMENT_COUNT fragment modules.
+ */
+void pvklDestroyMaterialShaders(PvkDevice device, PvkShaderModule *vertex, PvkShaderModule *fragment);
 
 /** @} */
 
