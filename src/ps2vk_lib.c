@@ -1298,3 +1298,61 @@ void pvklDestroyMaterialShaders(PvkDevice device, PvkShaderModule *vertex, PvkSh
         fragment[i] = NULL;
     }
 }
+
+void pvklPerspective(float *matrix, float fovY, float aspect, float zNear, float zFar)
+{
+    float f;
+
+    if (!matrix) {
+        pvk_error("pvklPerspective: matrix must not be NULL\n");
+        return;
+    }
+    f = 1.0f / tanf(fovY * 0.5f);
+    memset(matrix, 0, 16 * sizeof(float));
+    matrix[0]  = f / aspect;
+    matrix[5]  = -f;                                /* y down */
+    matrix[10] = zFar / (zNear - zFar);             /* depth 0 at zNear, 1 at zFar */
+    matrix[11] = -1.0f;                             /* w = -z */
+    matrix[14] = zNear * zFar / (zNear - zFar);
+}
+
+void pvklLookAt(float *matrix, const float *eye, const float *target, const float *up)
+{
+    float f[3], s[3], u[3], len;
+
+    if (!matrix || !eye || !target || !up) {
+        pvk_error("pvklLookAt: matrix, eye, target and up must not be NULL\n");
+        return;
+    }
+    f[0] = target[0] - eye[0];
+    f[1] = target[1] - eye[1];
+    f[2] = target[2] - eye[2];
+    len = sqrtf(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
+    if (len == 0.0f) {
+        pvk_error("pvklLookAt: eye and target are the same point\n");
+        return;
+    }
+    f[0] /= len; f[1] /= len; f[2] /= len;
+    s[0] = f[1] * up[2] - f[2] * up[1];                  /* right = forward x up */
+    s[1] = f[2] * up[0] - f[0] * up[2];
+    s[2] = f[0] * up[1] - f[1] * up[0];
+    len = sqrtf(s[0] * s[0] + s[1] * s[1] + s[2] * s[2]);
+    if (len == 0.0f) {
+        pvk_error("pvklLookAt: up is zero or points along target - eye\n");
+        return;
+    }
+    s[0] /= len; s[1] /= len; s[2] /= len;
+    u[0] = s[1] * f[2] - s[2] * f[1];                    /* camera up = right x forward */
+    u[1] = s[2] * f[0] - s[0] * f[2];
+    u[2] = s[0] * f[1] - s[1] * f[0];
+    for (int i = 0; i < 3; i++) {
+        matrix[i * 4 + 0] = s[i];
+        matrix[i * 4 + 1] = u[i];
+        matrix[i * 4 + 2] = -f[i];                       /* the camera looks down -z */
+        matrix[i * 4 + 3] = 0.0f;
+    }
+    matrix[12] = -(s[0] * eye[0] + s[1] * eye[1] + s[2] * eye[2]);
+    matrix[13] = -(u[0] * eye[0] + u[1] * eye[1] + u[2] * eye[2]);
+    matrix[14] = f[0] * eye[0] + f[1] * eye[1] + f[2] * eye[2];
+    matrix[15] = 1.0f;
+}

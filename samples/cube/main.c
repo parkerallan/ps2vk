@@ -74,19 +74,6 @@ static void build_cube(Position *pos, TexCoord *uv, uint16_t *idx)
     }
 }
 
-/* Column-major 4x4 matrices: m[col * 4 + row]. */
-/* Vulkan clip space: y points down, depth 0 (near) to 1 (far). */
-static void mat_perspective(float *m, float fovY, float aspect, float near, float far)
-{
-    float f = 1.0f / tanf(fovY * 0.5f);
-    memset(m, 0, 16 * sizeof(float));
-    m[0]  = f / aspect;
-    m[5]  = -f;
-    m[10] = far / (near - far);
-    m[11] = -1.0f;
-    m[14] = near * far / (near - far);
-}
-
 int main(void)
 {
     PvkInstance instance;
@@ -120,7 +107,7 @@ int main(void)
     static Position positions[24];
     static TexCoord uvs[24];
     static uint16_t indices[36];
-    MATRIX proj;
+    MATRIX proj, view;
     PvklImage pic;
 
     build_cube(positions, uvs, indices);
@@ -472,7 +459,12 @@ int main(void)
     pvklFreeImage(&pic);
 
     /* For a 16:9 TV, which stretches the 640x448 picture to that shape. */
-    mat_perspective(proj, 60.0f * 3.14159265f / 180.0f, 16.0f / 9.0f, 0.5f, 10.0f);
+    pvklPerspective(proj, 60.0f * 3.14159265f / 180.0f, 16.0f / 9.0f, 0.5f, 10.0f);
+    /* The camera stands 4 units in front of the cube and looks at its center. */
+    {
+        float eye[3] = { 0.0f, 0.0f, 4.0f }, target[3] = { 0.0f, 0.0f, 0.0f }, up[3] = { 0.0f, 1.0f, 0.0f };
+        pvklLookAt(view, eye, target, up);
+    }
 
     printf("cube: running\n");
 
@@ -541,12 +533,11 @@ int main(void)
     for (unsigned frame = 0;; frame++) {
         uint32_t imageIndex;
         VECTOR spin = { (float)frame * 0.013f, (float)frame * 0.02f, 0.0f, 0.0f };
-        VECTOR move = { 0.0f, 0.0f, -4.0f, 1.0f };
         MATRIX mvp;
 
         matrix_unit(mvp);
         matrix_rotate(mvp, mvp, spin);     /* model: spin about y, then x */
-        matrix_translate(mvp, mvp, move);  /* view: push it in front of the camera */
+        matrix_multiply(mvp, mvp, view);   /* view */
         matrix_multiply(mvp, mvp, proj);   /* projection */
 
         /* The draw reads the uniform buffer when it runs, so the previous frame must be done with it. */

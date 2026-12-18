@@ -4837,6 +4837,66 @@ PvkResult pvklCreateMaterialShaders(PvkDevice device, PvkShaderModule *vertex, P
  */
 void pvklDestroyMaterialShaders(PvkDevice device, PvkShaderModule *vertex, PvkShaderModule *fragment);
 
+/**
+ * @brief Builds a perspective projection matrix for clip space: y down, depth 0 at the near plane and 1 at the far plane.
+ *
+ * The camera looks down -z. The matrix is 16 floats, column-major: element
+ * [column * 4 + row], the layout math3d's matrix_multiply() takes; the
+ * projection is its last argument. math3d's create_view_screen() builds
+ * OpenGL's clip space instead, with y up and depth -1 to 1.
+ *
+ * | Element | Value, f = 1 / tan(fovY / 2) |
+ * | --- | --- |
+ * | [0] | f / aspect |
+ * | [5] | -f |
+ * | [10] | zFar / (zNear - zFar) |
+ * | [11] | -1 |
+ * | [14] | zNear * zFar / (zNear - zFar) |
+ * | Others | 0 |
+ *
+ * @param[out] matrix 16 floats.
+ * @param fovY   Vertical field of view in radians, above 0 and below pi.
+ * @param aspect Width divided by height of the viewport.
+ * @param zNear  Distance to the near plane, above 0.
+ * @param zFar   Distance to the far plane, above zNear.
+ */
+void pvklPerspective(float *matrix, float fovY, float aspect, float zNear, float zFar);
+
+/**
+ * @brief Builds a camera's view matrix from where the camera stands, the point the camera looks at and an up direction.
+ *
+ * The view matrix moves the world so the camera stands at the origin,
+ * looking down -z, with +x to its right and +y up: the space
+ * pvklPerspective() takes. The matrix is 16 floats, column-major: element
+ * [column * 4 + row], the layout math3d's matrix_multiply() takes; the view
+ * matrix goes between the model matrix and the projection.
+ *
+ * | Vector | Value |
+ * | --- | --- |
+ * | f, forward | normalize(target - eye) |
+ * | s, right | normalize(cross(f, up)) |
+ * | u, camera up | cross(s, f) |
+ *
+ * | Element | Value |
+ * | --- | --- |
+ * | [0], [4], [8] | s.x, s.y, s.z |
+ * | [1], [5], [9] | u.x, u.y, u.z |
+ * | [2], [6], [10] | -f.x, -f.y, -f.z |
+ * | [12], [13], [14] | -dot(s, eye), -dot(u, eye), dot(f, eye) |
+ * | [15] | 1 |
+ * | Others | 0 |
+ *
+ * When @p eye equals @p target, or @p up points along target - eye, no
+ * camera turn is defined: @p matrix is left unchanged and the reason is
+ * printed.
+ *
+ * @param[out] matrix 16 floats.
+ * @param eye    3 floats: x, y, z of the camera's position.
+ * @param target 3 floats: x, y, z of the point the camera looks at.
+ * @param up     3 floats: the direction that is up on the screen, usually 0, 1, 0; need not be unit length.
+ */
+void pvklLookAt(float *matrix, const float *eye, const float *target, const float *up);
+
 /** @} */
 
 /**

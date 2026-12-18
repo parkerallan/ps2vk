@@ -75,27 +75,17 @@ static void build_cube(Vertex *v, uint16_t *idx)
 }
 
 /* Column-major 4x4 matrices: m[col * 4 + row]. */
-/* Vulkan clip space: y points down, depth 0 (near) to 1 (far). */
-static void mat_perspective(float *m, float fovY, float aspect, float near, float far)
-{
-    float f = 1.0f / tanf(fovY * 0.5f);
-    memset(m, 0, 16 * sizeof(float));
-    m[0]  = f / aspect;
-    m[5]  = -f;
-    m[10] = far / (near - far);
-    m[11] = -1.0f;
-    m[14] = near * far / (near - far);
-}
-
-/* projection * translate(0, 0, z) * rotate_x(rx) * rotate_y(ry). */
-static void cube_mvp(float *mvp, float *proj, float ry, float rx, float z)
+/* projection * view * rotate_x(rx) * rotate_y(ry); the camera stands distance in front of the cube. */
+static void cube_mvp(float *mvp, float *proj, float ry, float rx, float distance)
 {
     VECTOR spin = { rx, ry, 0.0f, 0.0f };
-    VECTOR move = { 0.0f, 0.0f, z, 1.0f };
+    float eye[3] = { 0.0f, 0.0f, distance }, target[3] = { 0.0f, 0.0f, 0.0f }, up[3] = { 0.0f, 1.0f, 0.0f };
+    MATRIX view;
 
+    pvklLookAt(view, eye, target, up);
     matrix_unit(mvp);
     matrix_rotate(mvp, mvp, spin);
-    matrix_translate(mvp, mvp, move);
+    matrix_multiply(mvp, mvp, view);
     matrix_multiply(mvp, mvp, proj);
 }
 
@@ -371,8 +361,8 @@ int main(void)
     PvkCommandBufferBeginInfo beginInfo = { .flags = 0 };
 
     /* The target is square; the display is 4:3 whatever the pixel count. */
-    mat_perspective(innerProj, 60.0f * 3.14159265f / 180.0f, 1.0f, 0.5f, 10.0f);
-    mat_perspective(outerProj, 60.0f * 3.14159265f / 180.0f, 4.0f / 3.0f, 0.5f, 10.0f);
+    pvklPerspective(innerProj, 60.0f * 3.14159265f / 180.0f, 1.0f, 0.5f, 10.0f);
+    pvklPerspective(outerProj, 60.0f * 3.14159265f / 180.0f, 4.0f / 3.0f, 0.5f, 10.0f);
 
     printf("rtt: running\n");
 
@@ -472,8 +462,8 @@ int main(void)
         uint32_t imageIndex;
         MATRIX innerMvp, outerMvp;
 
-        cube_mvp(innerMvp, innerProj, (float)frame * 0.05f, (float)frame * 0.031f, -3.2f);
-        cube_mvp(outerMvp, outerProj, (float)frame * 0.01f, 0.5f + sinf((float)frame * 0.007f) * 0.4f, -4.0f);
+        cube_mvp(innerMvp, innerProj, (float)frame * 0.05f, (float)frame * 0.031f, 3.2f);
+        cube_mvp(outerMvp, outerProj, (float)frame * 0.01f, 0.5f + sinf((float)frame * 0.007f) * 0.4f, 4.0f);
 
         /* The draws read the uniform buffers when they run, so the previous frame must be done with them. */
         CHECK(pvkWaitForFences(device, 1, &fence));

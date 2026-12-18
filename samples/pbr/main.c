@@ -93,18 +93,6 @@ static void node_matrix(const PvklModel *model, uint32_t index, float *world, fl
     }
 }
 
-/* Vulkan clip space: y points down, depth 0 (near) to 1 (far). */
-static void mat_perspective(float *m, float fovY, float aspect, float near, float far)
-{
-    float f = 1.0f / tanf(fovY * 0.5f);
-    memset(m, 0, 16 * sizeof(float));
-    m[0]  = f / aspect;
-    m[5]  = -f;
-    m[10] = far / (near - far);
-    m[11] = -1.0f;
-    m[14] = near * far / (near - far);
-}
-
 /* A flat grid for sky.vert to bend: x goes once around the sphere, y from its top to its bottom.
  * One triangle strip per ring. */
 static void sky_grid(float (*grid)[2], uint16_t *indices)
@@ -738,7 +726,7 @@ int main(void)
         CHECK(pvkEndCommandBuffer(cmds[i]));
     }
 
-    mat_perspective(proj, 60.0f * 3.14159265f / 180.0f, 4.0f / 3.0f, 0.5f, 20.0f);
+    pvklPerspective(proj, 60.0f * 3.14159265f / 180.0f, 4.0f / 3.0f, 0.5f, 20.0f);
     /* The camera does not turn, so the sky's matrix is the projection, written once. */
     memcpy(frame[MAX_MESHES].mvp, proj, sizeof(proj));
 

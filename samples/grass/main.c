@@ -33,18 +33,6 @@
         }                                                                 \
     } while (0)
 
-/* Vulkan clip space: y points down, depth 0 (near) to 1 (far). */
-static void mat_perspective(float *m, float fovY, float aspect, float near, float far)
-{
-    float f = 1.0f / tanf(fovY * 0.5f);
-    memset(m, 0, 16 * sizeof(float));
-    m[0]  = f / aspect;
-    m[5]  = -f;
-    m[10] = far / (near - far);
-    m[11] = -1.0f;
-    m[14] = near * far / (near - far);
-}
-
 /* A number from 0 to 1, the same sequence every run. */
 static float random01(void)
 {
@@ -117,8 +105,6 @@ int main(void)
     PvkSemaphore imageAvailable, renderDone;
     Scene *scene;
     MATRIX proj, view, viewProj;
-    VECTOR tilt = { PITCH, 0.0f, 0.0f, 0.0f };
-    VECTOR move = { 0.0f, -EYE_HEIGHT, -EYE_Z, 1.0f };
     float *blades;
     void *mapped;
 
@@ -175,10 +161,12 @@ int main(void)
     CHECK(pvkCreateImageView(device, &depthViewInfo, &depthView));
 
     /* The camera, and where it sees the horizon: the direction (0, 0, -1) in clip space. */
-    mat_perspective(proj, FOV_Y, ASPECT, 0.5f, 60.0f);
-    matrix_unit(view);
-    matrix_translate(view, view, move);
-    matrix_rotate(view, view, tilt);
+    pvklPerspective(proj, FOV_Y, ASPECT, 0.5f, 60.0f);
+    {
+        float eye[3] = { 0.0f, EYE_HEIGHT, EYE_Z }, up[3] = { 0.0f, 1.0f, 0.0f };
+        float target[3] = { 0.0f, EYE_HEIGHT - sinf(PITCH), EYE_Z - cosf(PITCH) }; /* PITCH below -z */
+        pvklLookAt(view, eye, target, up);
+    }
     matrix_multiply(viewProj, view, proj);
     float horizon = -tanf(PITCH) / tanf(FOV_Y * 0.5f);
 

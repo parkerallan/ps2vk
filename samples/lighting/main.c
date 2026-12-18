@@ -113,19 +113,6 @@ static void build_sphere(Vertex *v, uint16_t *idx)
     }
 }
 
-/* Column-major 4x4 matrices: m[col * 4 + row]. */
-/* Vulkan clip space: y points down, depth 0 (near) to 1 (far). */
-static void mat_perspective(float *m, float fovY, float aspect, float near, float far)
-{
-    float f = 1.0f / tanf(fovY * 0.5f);
-    memset(m, 0, 16 * sizeof(float));
-    m[0]  = f / aspect;
-    m[5]  = -f;
-    m[10] = far / (near - far);
-    m[11] = -1.0f;
-    m[14] = near * far / (near - far);
-}
-
 int main(void)
 {
     PvkInstance instance;
@@ -161,7 +148,6 @@ int main(void)
     static Vertex vertices[VERTEX_COUNT];
     static uint16_t indices[INDEX_COUNT];
     MATRIX proj, view;
-    VECTOR back = { 0.0f, 0.0f, -3.5f, 1.0f };
 
     build_sphere(vertices, indices);
 
@@ -291,9 +277,11 @@ int main(void)
     CHECK(pvkBindBufferMemory(device, cameraBuffer, cameraMemory, 0));
     CHECK(pvkMapMemory(device, cameraMemory, 0, sizeof(Camera), &mapped));
     camera = mapped;
-    mat_perspective(proj, 60.0f * 3.14159265f / 180.0f, 4.0f / 3.0f, 0.5f, 10.0f); /* the display is 4:3 */
-    matrix_unit(view);
-    matrix_translate(view, view, back);
+    pvklPerspective(proj, 60.0f * 3.14159265f / 180.0f, 4.0f / 3.0f, 0.5f, 10.0f); /* the display is 4:3 */
+    {
+        float eye[3] = { 0.0f, 0.0f, 3.5f }, target[3] = { 0.0f, 0.0f, 0.0f }, up[3] = { 0.0f, 1.0f, 0.0f };
+        pvklLookAt(view, eye, target, up); /* 3.5 units in front of the sphere */
+    }
     matrix_multiply(camera->viewProj, view, proj);
     pvkUnmapMemory(device, cameraMemory);
 

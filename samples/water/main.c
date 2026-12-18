@@ -71,19 +71,6 @@ static PvkResult make_buffer(PvkPhysicalDevice physicalDevice, PvkDevice device,
     return pvkMapMemory(device, memory, 0, size, mapped);
 }
 
-/* Column-major 4x4 matrices: m[col * 4 + row]. */
-/* Vulkan clip space: y points down, depth 0 (near) to 1 (far). */
-static void mat_perspective(float *m, float fovY, float aspect, float near, float far)
-{
-    float f = 1.0f / tanf(fovY * 0.5f);
-    memset(m, 0, 16 * sizeof(float));
-    m[0]  = f / aspect;
-    m[5]  = -f;
-    m[10] = far / (near - far);
-    m[11] = -1.0f;
-    m[14] = near * far / (near - far);
-}
-
 /* The sky the water reflects, as CT32 texels (red in the low byte, full alpha 0x80): dark
  * overhead (v = 0) as the background, lighter towards the horizon (v = 1), with the moon. */
 static void build_sky(uint32_t *texels)
@@ -135,9 +122,7 @@ int main(void)
     PvkCommandBuffer cmd, cmds[2][2];
     PvkFence fence;
     PvkSemaphore imageAvailable, renderDone;
-    MATRIX proj;
-    VECTOR tilt = { 0.2f, 0.0f, 0.0f, 0.0f };
-    VECTOR move = { 0.0f, -0.25f, -1.9f, 1.0f };
+    MATRIX proj, view;
     Push push;
 
     PvkInstanceCreateInfo instanceInfo = { .applicationName = "water" };
@@ -395,17 +380,19 @@ int main(void)
     CHECK(pvkQueueSubmit(queue, 1, &uploadSubmit, fence));
 
     /* For a 16:9 TV, which stretches the 640x448 picture to that shape. */
-    mat_perspective(proj, 50.0f * 3.14159265f / 180.0f, 16.0f / 9.0f, 0.5f, 10.0f);
+    pvklPerspective(proj, 50.0f * 3.14159265f / 180.0f, 16.0f / 9.0f, 0.5f, 10.0f);
+    /* The camera stands 0.62 over the water and looks at the water 3.07 units ahead, 0.2 radians down. */
+    {
+        float eye[3] = { 0.0f, 0.6225f, 1.8125f }, target[3] = { 0.0f, 0.0f, -1.2584f }, up[3] = { 0.0f, 1.0f, 0.0f };
+        pvklLookAt(view, eye, target, up);
+    }
     srand(1);
 
     /* The mesh's indices: the quads on or near the screen. The camera stays still, so the rest are
      * left out once here; their corners would land outside the GS's 4096-pixel space. */
     {
         MATRIX m;
-        matrix_unit(m);
-        matrix_rotate(m, m, tilt);
-        matrix_translate(m, m, move);
-        matrix_multiply(m, m, proj);
+        matrix_multiply(m, view, proj);
         for (int y = 0; y < ROWS - 1; y++)
             for (int x = 0; x < COLS - 1; x++) {
                 uint16_t a = (uint16_t)(y * COLS + x), b = (uint16_t)(a + 1), c = (uint16_t)(a + COLS), d = (uint16_t)(c + 1);
@@ -434,10 +421,7 @@ int main(void)
     printf("water: running, %u of %u quads drawn\n", (unsigned)(indexCount / 6), (unsigned)((COLS - 1) * (ROWS - 1)));
 
     /* The surface stays still; the camera stands low over the water, looking out across it. */
-    matrix_unit(push.mvp);
-    matrix_rotate(push.mvp, push.mvp, tilt);
-    matrix_translate(push.mvp, push.mvp, move);
-    matrix_multiply(push.mvp, push.mvp, proj);
+    matrix_multiply(push.mvp, view, proj);
     matrix_multiply(moonMvp, moonModel, push.mvp);
 
     /* Recorded once: one command buffer for each pair of height buffers a frame reads and swapchain
