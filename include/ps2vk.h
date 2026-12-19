@@ -4527,6 +4527,54 @@ PvkResult pvklLoadClip(const PvklModel *model, const char *path, uint32_t clip, 
  */
 void pvklFreeClip(PvklLoadedClip *loaded);
 
+/** @brief One node's place relative to the node's parent at one time of a clip, written by pvklSampleAnimation(). */
+typedef struct PvklNodePose {
+    float translation[3]; /**< Translation from the parent. */
+    float rotation[4];    /**< Rotation from the parent, a unit quaternion: x, y, z, w. */
+    float scale[3];       /**< Scale from the parent. */
+} PvklNodePose;
+
+/**
+ * @brief Writes every node's pose at one time of a clip read by pvklLoadClip(): each node's translation, rotation and scale, and each node's world matrix.
+ *
+ * Each node starts from PvklModel::nodes. Each channel of @p clip then
+ * replaces the member PvklChannel::path names with the channel's value at
+ * @p time:
+ *
+ * | PvklChannel::interpolation | Value between two keys |
+ * |----------------------------|------------------------|
+ * | PVKL_INTERPOLATION_STEP    | The earlier key's |
+ * | PVKL_INTERPOLATION_LINEAR  | Translation and scale: blended by time. Rotation: blended along the shorter arc, unit length |
+ *
+ * Before a channel's first key the first key's value is used, and after the
+ * last key the last key's. A @p time below 0, a NaN or an infinity is taken
+ * as 0, and one above PvklLoadedClip::duration as the duration; the
+ * function keeps no time between calls.
+ *
+ * A node's world matrix is the node's own matrix, scale then rotation then
+ * translation, followed by the parent's world matrix; a root's world matrix
+ * is the node's own. The parents are worked out before their children, with
+ * math3d's matrix_multiply(). Each matrix is 16 floats, column-major:
+ * element [column * 4 + row], the layout math3d's matrix_multiply() takes.
+ * The application links math3d, -lmath3d.
+ *
+ * The function allocates no memory: the application owns @p nodes and
+ * @p worldMatrices, one element per node, and keeps one pair per drawn
+ * model, since two models drawn from one PvklModel can be at different
+ * times of different clips.
+ *
+ * @param model A model read by pvklLoadModel().
+ * @param clip  A clip of @p model read by pvklLoadClip().
+ * @param time  Seconds from the start of the clip.
+ * @param[out] nodes PvklModel::nodeCount elements: node n's translation, rotation and scale.
+ * @param[out] worldMatrices PvklModel::nodeCount matrices, 16-byte aligned, such as an array of math3d's MATRIX: node n's world matrix.
+ *
+ * A NULL argument, a freed @p clip or a channel naming a node outside
+ * PvklModel::nodes writes nothing; the reason is printed.
+ */
+void pvklSampleAnimation(const PvklModel *model, const PvklLoadedClip *clip, float time, PvklNodePose *nodes,
+                         float (*worldMatrices)[16]);
+
 /**
  * @brief Finds the material of a model by its glTF name.
  *

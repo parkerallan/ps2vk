@@ -10,7 +10,7 @@ FONT_SIZES = 16
 EE_BIN  = gui.elf
 EE_OBJS = main.o
 EE_INCS = -I$(PS2VK)/include -I$(PS2SDK)/ports/include
-EE_LIBS = -L$(PS2VK)/lib -L$(PS2SDK)/ports/lib -lps2vk -ldraw -lgraph -lpacket2 -ldma -lpad -lpng -lz -lm
+EE_LIBS = -L$(PS2VK)/lib -L$(PS2SDK)/ports/lib -lps2vk -ldraw -lgraph -lpacket2 -ldma -lpad -lpng -lz -lmath3d -lm
 EE_WARNFLAGS = -Wall -Wextra
 
 all: $(EE_BIN) build/font.pvf

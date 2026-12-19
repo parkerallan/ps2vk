@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <math3d.h>
 #include <png.h>
 
 #include "ps2vk.h"
@@ -828,6 +829,125 @@ void pvklFreeClip(PvklLoadedClip *loaded)
         return;
     free((void *)loaded->channels);
     memset(loaded, 0, sizeof(*loaded));
+}
+
+/* The channel's value at time t into out: 3 floats, or 4 for a rotation. */
+static void sample_channel(const PvklLoadedClip *clip, const PvklChannel *ch, float t, float *out)
+{
+    const float *times = (const float *)((const uint8_t *)clip->channels + ch->timesOffset);
+    const float *values = (const float *)((const uint8_t *)clip->channels + ch->valuesOffset);
+    uint32_t n = ch->path == PVKL_CHANNEL_PATH_ROTATION ? 4 : 3, lo = 0, hi = ch->keyCount - 1, i;
+    const float *a, *b;
+    float f, dot, wa, wb, len;
+
+    if (t <= times[0] || ch->keyCount == 1) {
+        memcpy(out, values, n * sizeof(float));
+        return;
+    }
+    if (t >= times[hi]) {
+        memcpy(out, values + hi * n, n * sizeof(float));
+        return;
+    }
+    while (hi - lo > 1) {                                   /* times[lo] <= t < times[hi] */
+        uint32_t mid = (lo + hi) / 2;
+        if (times[mid] <= t)
+            lo = mid;
+        else
+            hi = mid;
+    }
+    a = values + lo * n;
+    b = values + hi * n;
+    f = times[hi] > times[lo] ? (t - times[lo]) / (times[hi] - times[lo]) : 0.0f;
+    if (ch->interpolation == PVKL_INTERPOLATION_STEP || f == 0.0f) {
+        memcpy(out, a, n * sizeof(float));
+        return;
+    }
+    wa = 1.0f - f;
+    wb = f;
+    if (n == 4) {
+        dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+        if (dot < 0.0f) {                                   /* q and -q are one rotation: take the shorter arc */
+            dot = -dot;
+            wb = -wb;
+        }
+        if (dot < 0.9995f) {                                /* slerp; nearly equal keys blend linearly */
+            float angle = acosf(dot), s = sinf(angle);
+            wa = sinf(wa * angle) / s;
+            wb = (wb < 0.0f ? -1.0f : 1.0f) * sinf(f * angle) / s;
+        }
+    }
+    for (i = 0; i < n; i++)
+        out[i] = wa * a[i] + wb * b[i];
+    if (n == 4) {
+        len = sqrtf(out[0] * out[0] + out[1] * out[1] + out[2] * out[2] + out[3] * out[3]);
+        for (i = 0; i < 4; i++)
+            out[i] /= len;
+    }
+}
+
+void pvklSampleAnimation(const PvklModel *model, const PvklLoadedClip *clip, float time, PvklNodePose *nodes,
+                         float (*worldMatrices)[16])
+{
+    MATRIX local;
+    uint32_t i;
+
+    if (!model || !model->nodes || !clip || !clip->channels || !nodes || !worldMatrices) {
+        pvk_error("pvklSampleAnimation: model, nodes and worldMatrices must not be NULL and clip must be loaded by pvklLoadClip\n");
+        return;
+    }
+    for (i = 0; i < clip->channelCount; i++)
+        if (clip->channels[i].node >= model->nodeCount) {
+            pvk_error("pvklSampleAnimation: channel %u names node %u, the model has %u nodes\n", (unsigned)i,
+                      (unsigned)clip->channels[i].node, (unsigned)model->nodeCount);
+            return;
+        }
+    uint32_t bits;
+    memcpy(&bits, &time, sizeof(bits));
+    if ((bits & 0x7f800000u) == 0x7f800000u || time < 0.0f)  /* the EE FPU compares NaN and infinity as huge numbers */
+        time = 0.0f;
+    if (time > clip->duration)
+        time = clip->duration;
+
+    for (i = 0; i < model->nodeCount; i++) {
+        memcpy(nodes[i].translation, model->nodes[i].translation, sizeof(nodes[i].translation));
+        memcpy(nodes[i].rotation, model->nodes[i].rotation, sizeof(nodes[i].rotation));
+        memcpy(nodes[i].scale, model->nodes[i].scale, sizeof(nodes[i].scale));
+    }
+    for (i = 0; i < clip->channelCount; i++) {
+        const PvklChannel *ch = &clip->channels[i];
+        PvklNodePose *p = &nodes[ch->node];
+
+        sample_channel(clip, ch, time,
+                       ch->path == PVKL_CHANNEL_PATH_TRANSLATION ? p->translation :
+                       ch->path == PVKL_CHANNEL_PATH_ROTATION    ? p->rotation : p->scale);
+    }
+
+    for (i = 0; i < model->nodeCount; i++) {
+        const PvklNodePose *p = &nodes[i];
+        float x = p->rotation[0], y = p->rotation[1], z = p->rotation[2], w = p->rotation[3];
+        uint32_t parent = model->nodes[i].parent;
+        float *m = parent == PVKL_NONE ? worldMatrices[i] : local;
+
+        /* Scale, then rotation, then translation: element [column * 4 + row]. */
+        m[0]  = (1.0f - 2.0f * (y * y + z * z)) * p->scale[0];
+        m[1]  = 2.0f * (x * y + z * w) * p->scale[0];
+        m[2]  = 2.0f * (x * z - y * w) * p->scale[0];
+        m[3]  = 0.0f;
+        m[4]  = 2.0f * (x * y - z * w) * p->scale[1];
+        m[5]  = (1.0f - 2.0f * (x * x + z * z)) * p->scale[1];
+        m[6]  = 2.0f * (y * z + x * w) * p->scale[1];
+        m[7]  = 0.0f;
+        m[8]  = 2.0f * (x * z + y * w) * p->scale[2];
+        m[9]  = 2.0f * (y * z - x * w) * p->scale[2];
+        m[10] = (1.0f - 2.0f * (x * x + y * y)) * p->scale[2];
+        m[11] = 0.0f;
+        m[12] = p->translation[0];
+        m[13] = p->translation[1];
+        m[14] = p->translation[2];
+        m[15] = 1.0f;
+        if (parent != PVKL_NONE)
+            matrix_multiply(worldMatrices[i], local, worldMatrices[parent]);  /* own matrix, then the parent's */
+    }
 }
 
 uint32_t pvklFindMaterial(const PvklModel *model, const char *name)

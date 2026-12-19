@@ -11,7 +11,7 @@ EE_BIN  = pbr.elf
 EE_OBJS = main.o
 SHADERS = build/sky_vert.pvs build/sky_frag.pvs build/skymap_vert.pvs
 EE_INCS = -I$(PS2VK)/include -I$(PS2SDK)/ports/include
-EE_LIBS = -L$(PS2VK)/lib -L$(PS2SDK)/ports/lib -lps2vk -ldraw -lgraph -lpacket2 -ldma -lpng -lz -lm
+EE_LIBS = -L$(PS2VK)/lib -L$(PS2SDK)/ports/lib -lps2vk -ldraw -lgraph -lpacket2 -ldma -lpng -lz -lmath3d -lm
 EE_WARNFLAGS = -Wall -Wextra
 
 all: $(EE_BIN) build/helmet.pvm $(SHADERS)
