@@ -4576,6 +4576,77 @@ void pvklSampleAnimation(const PvklModel *model, const PvklLoadedClip *clip, flo
                          float (*worldMatrices)[16]);
 
 /**
+ * @brief Whether a PvklAnimationPlayer's time moves.
+ *
+ * | State                       | What pvklPlayerUpdate() does |
+ * |-----------------------------|------------------------------|
+ * | PVKL_PLAYER_STATE_STOPPED   | Sets PvklAnimationPlayer::time to 0 and samples there |
+ * | PVKL_PLAYER_STATE_PLAYING   | Advances the time, then samples |
+ * | PVKL_PLAYER_STATE_PAUSED    | Samples at the time as it is |
+ */
+typedef enum PvklPlayerState {
+    PVKL_PLAYER_STATE_STOPPED = 0, /**< At the first frame of the clip. */
+    PVKL_PLAYER_STATE_PLAYING = 1, /**< The time advances by each update's elapsed time times PvklAnimationPlayer::speed. */
+    PVKL_PLAYER_STATE_PAUSED  = 2  /**< The time holds; also set by pvklPlayerUpdate() when a clip without looping reaches its end. */
+} PvklPlayerState;
+
+/**
+ * @brief One drawn model's clip and time, advanced by pvklPlayerUpdate().
+ *
+ * The application owns the structure, fills every member before the first
+ * pvklPlayerUpdate() and controls the player by writing the members:
+ *
+ * | Control | Members the application writes |
+ * |---------|-------------------------------|
+ * | Play    | @c state = PVKL_PLAYER_STATE_PLAYING |
+ * | Pause   | @c state = PVKL_PLAYER_STATE_PAUSED |
+ * | Stop    | @c state = PVKL_PLAYER_STATE_STOPPED |
+ * | Seek    | @c time |
+ * | Speed   | @c speed |
+ * | Looping | @c loop |
+ * | Change clip | @c clip, and @c time for where in the new clip to start |
+ *
+ * Each drawn model has a player of its own; players can share one
+ * PvklLoadedClip.
+ */
+typedef struct PvklAnimationPlayer {
+    const PvklLoadedClip *clip;  /**< A clip read by pvklLoadClip(), kept loaded while the player uses it. */
+    PvklPlayerState       state; /**< Whether the time moves. */
+    float                 time;  /**< Seconds from the start of the clip, 0 to PvklLoadedClip::duration after each pvklPlayerUpdate(). */
+    float                 speed; /**< Seconds of the clip per second of elapsed time: 1 is the clip's own speed, 0.5 half, 2 double; below 0 the clip plays backward. */
+    uint32_t              loop;  /**< Nonzero: past an end the time wraps to the other end. 0: the time stops at the end and @c state becomes PVKL_PLAYER_STATE_PAUSED. */
+} PvklAnimationPlayer;
+
+/**
+ * @brief Advances a player's time by one frame's elapsed time and writes the pose at the new time with pvklSampleAnimation().
+ *
+ * With PVKL_PLAYER_STATE_PLAYING, PvklAnimationPlayer::time grows by
+ * @p elapsed times PvklAnimationPlayer::speed. A time past
+ * PvklLoadedClip::duration, or below 0 when playing backward, wraps by
+ * whole durations with PvklAnimationPlayer::loop, so an @p elapsed longer
+ * than the clip lands where the clip would be; without looping the time
+ * stops at the end it passed and the state becomes
+ * PVKL_PLAYER_STATE_PAUSED. A time the application wrote outside 0 to the
+ * duration is brought inside in the same way. A clip of duration 0 stays
+ * at time 0.
+ *
+ * A NaN or an infinity in @p elapsed, PvklAnimationPlayer::speed or
+ * PvklAnimationPlayer::time is taken as 0. The function allocates no
+ * memory.
+ *
+ * @param model   A model read by pvklLoadModel().
+ * @param player  The drawn model's player; PvklAnimationPlayer::time and @c state are updated.
+ * @param elapsed Seconds since the previous update, such as 1/60 at 60 frames a second.
+ * @param[out] nodes PvklModel::nodeCount elements, see pvklSampleAnimation().
+ * @param[out] worldMatrices PvklModel::nodeCount matrices, 16-byte aligned, see pvklSampleAnimation().
+ *
+ * A NULL argument, a NULL or freed PvklAnimationPlayer::clip or a state
+ * outside PvklPlayerState changes and writes nothing; the reason is printed.
+ */
+void pvklPlayerUpdate(const PvklModel *model, PvklAnimationPlayer *player, float elapsed, PvklNodePose *nodes,
+                      float (*worldMatrices)[16]);
+
+/**
  * @brief Finds the material of a model by its glTF name.
  *
  * The name is compared with PvklMaterial::name, upper and lower case

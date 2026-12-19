@@ -831,6 +831,15 @@ void pvklFreeClip(PvklLoadedClip *loaded)
     memset(loaded, 0, sizeof(*loaded));
 }
 
+/* Exponent bits all set: NaN or infinity, which the EE FPU compares as huge numbers. */
+static int is_finite(float f)
+{
+    uint32_t bits;
+
+    memcpy(&bits, &f, sizeof(bits));
+    return (bits & 0x7f800000u) != 0x7f800000u;
+}
+
 /* The channel's value at time t into out: 3 floats, or 4 for a rotation. */
 static void sample_channel(const PvklLoadedClip *clip, const PvklChannel *ch, float t, float *out)
 {
@@ -901,9 +910,7 @@ void pvklSampleAnimation(const PvklModel *model, const PvklLoadedClip *clip, flo
                       (unsigned)clip->channels[i].node, (unsigned)model->nodeCount);
             return;
         }
-    uint32_t bits;
-    memcpy(&bits, &time, sizeof(bits));
-    if ((bits & 0x7f800000u) == 0x7f800000u || time < 0.0f)  /* the EE FPU compares NaN and infinity as huge numbers */
+    if (!is_finite(time) || time < 0.0f)
         time = 0.0f;
     if (time > clip->duration)
         time = clip->duration;
@@ -948,6 +955,48 @@ void pvklSampleAnimation(const PvklModel *model, const PvklLoadedClip *clip, flo
         if (parent != PVKL_NONE)
             matrix_multiply(worldMatrices[i], local, worldMatrices[parent]);  /* own matrix, then the parent's */
     }
+}
+
+void pvklPlayerUpdate(const PvklModel *model, PvklAnimationPlayer *player, float elapsed, PvklNodePose *nodes,
+                      float (*worldMatrices)[16])
+{
+    PvklPlayerState state;
+    float duration, time, step;
+
+    if (!model || !player || !player->clip || !player->clip->channels || !nodes || !worldMatrices) {
+        pvk_error("pvklPlayerUpdate: model, player, nodes and worldMatrices must not be NULL and the player's clip must be loaded by pvklLoadClip\n");
+        return;
+    }
+    if ((uint32_t)player->state > PVKL_PLAYER_STATE_PAUSED) {
+        pvk_error("pvklPlayerUpdate: state %u is not a PvklPlayerState\n", (unsigned)player->state);
+        return;
+    }
+    state    = player->state;
+    duration = player->clip->duration;
+    time     = is_finite(player->time) ? player->time : 0.0f;
+    if (state == PVKL_PLAYER_STATE_STOPPED)
+        time = 0.0f;
+    else if (state == PVKL_PLAYER_STATE_PLAYING && is_finite(elapsed) && is_finite(player->speed)) {
+        step = elapsed * player->speed;
+        if (is_finite(step) && is_finite(time + step))
+            time += step;
+    }
+    if (!(duration > 0.0f))
+        time = 0.0f;
+    else if (time < 0.0f || time > duration) {
+        if (player->loop) {
+            time = fmodf(time, duration);                   /* whole durations off, either way */
+            if (time < 0.0f)
+                time += duration;
+        } else {
+            time = time < 0.0f ? 0.0f : duration;           /* held at the end it passed */
+            if (state == PVKL_PLAYER_STATE_PLAYING)
+                state = PVKL_PLAYER_STATE_PAUSED;
+        }
+    }
+    player->time  = time;
+    player->state = state;
+    pvklSampleAnimation(model, player->clip, time, nodes, worldMatrices);
 }
 
 uint32_t pvklFindMaterial(const PvklModel *model, const char *name)
