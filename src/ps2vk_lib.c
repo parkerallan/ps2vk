@@ -531,16 +531,10 @@ static const char *check_model(const PvklModelHeader *h)
     for (i = 0; i < h->skinCount; i++)
         if (!in_head(h, skins[i].jointsOffset, skins[i].jointCount, 4) || !in_head(h, skins[i].inverseBindOffset, skins[i].jointCount, 64))
             return "a skin";
-    for (i = 0; i < h->clipCount; i++) {
-        const PvklChannel *channels = (const PvklChannel *)(base + clips[i].channelsOffset);
-
-        if (!in_head(h, clips[i].channelsOffset, clips[i].channelCount, sizeof(PvklChannel)))
+    for (i = 0; i < h->clipCount; i++)
+        if (clips[i].offset > h->fileSize || clips[i].size > h->fileSize - clips[i].offset ||
+            (uint64_t)clips[i].channelCount * sizeof(PvklChannel) > clips[i].size)
             return "a clip";
-        for (k = 0; k < clips[i].channelCount; k++)
-            if (channels[k].node >= h->nodeCount || !in_head(h, channels[k].timesOffset, channels[k].keyCount, 4) ||
-                !in_head(h, channels[k].valuesOffset, channels[k].keyCount, channels[k].path == PVKL_CHANNEL_PATH_ROTATION ? 16 : 12))
-                return "a clip's channel";
-    }
     return NULL;
 }
 
@@ -763,6 +757,77 @@ fail:
     fclose(f);
     pvklFreeModel(model);
     return res;
+}
+
+PvkResult pvklLoadClip(const PvklModel *model, const char *path, uint32_t clip, PvklLoadedClip *loaded)
+{
+    PvklModelHeader header;
+    const PvklClip *c;
+    PvklChannel *channels;
+    PvkResult res = PVK_ERROR_FORMAT_NOT_SUPPORTED;
+    uint32_t i;
+    FILE *f;
+
+    if (loaded)
+        memset(loaded, 0, sizeof(*loaded));
+    if (!model || !model->file || !path || !loaded || clip >= model->clipCount) {
+        pvk_error("pvklLoadClip: model, path and loaded must not be NULL and clip must be below the model's clip count\n");
+        return PVK_ERROR_VALIDATION_FAILED;
+    }
+    c = &model->clips[clip];
+    f = fopen(path, "rb");
+    if (!f) {
+        pvk_error("pvklLoadClip: cannot open %s\n", path);
+        return PVK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (fread(&header, 1, sizeof(header), f) != sizeof(header) || memcmp(&header, model->file, sizeof(header))) {
+        pvk_error("pvklLoadClip: %s is not the file the model was read from\n", path);
+        fclose(f);
+        return PVK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    channels = malloc(c->size ? c->size : 1);
+    if (!channels) {
+        pvk_error("pvklLoadClip: out of memory for clip %u of %s (%u bytes)\n", (unsigned)clip, path, (unsigned)c->size);
+        fclose(f);
+        return PVK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    if (fseek(f, (long)c->offset, SEEK_SET) || fread(channels, 1, c->size, f) != c->size) {
+        pvk_error("pvklLoadClip: cannot read clip %u of %s\n", (unsigned)clip, path);
+        res = PVK_ERROR_INITIALIZATION_FAILED;
+        goto fail;
+    }
+    /* Every key a channel names must lie inside the block. */
+    for (i = 0; i < c->channelCount; i++) {
+        const PvklChannel *ch = &channels[i];
+        uint32_t valueSize = ch->path == PVKL_CHANNEL_PATH_ROTATION ? 16 : 12;
+
+        if (ch->node >= model->nodeCount || (uint32_t)ch->path > PVKL_CHANNEL_PATH_SCALE ||
+            (uint32_t)ch->interpolation > PVKL_INTERPOLATION_LINEAR || !ch->keyCount || (ch->timesOffset & 3) ||
+            (ch->valuesOffset & 3) || ch->timesOffset > c->size || (uint64_t)ch->keyCount * 4 > c->size - ch->timesOffset ||
+            ch->valuesOffset > c->size || (uint64_t)ch->keyCount * valueSize > c->size - ch->valuesOffset) {
+            pvk_error("pvklLoadClip: %s: channel %u of clip %u points outside the clip or the model's nodes\n", path,
+                      (unsigned)i, (unsigned)clip);
+            goto fail;
+        }
+    }
+    fclose(f);
+    loaded->duration     = c->duration;
+    loaded->channelCount = c->channelCount;
+    loaded->channels     = channels;
+    return PVK_SUCCESS;
+
+fail:
+    fclose(f);
+    free(channels);
+    return res;
+}
+
+void pvklFreeClip(PvklLoadedClip *loaded)
+{
+    if (!loaded)
+        return;
+    free((void *)loaded->channels);
+    memset(loaded, 0, sizeof(*loaded));
 }
 
 uint32_t pvklFindMaterial(const PvklModel *model, const char *name)

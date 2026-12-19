@@ -4127,7 +4127,7 @@ PvkResult pvklGenerateMipmaps(PvklImage *image, uint32_t mipLevels, PvkBufferIma
 #define PVKL_MODEL_MAGIC 0x4D4B5650u
 
 /** @brief The model file layout version PvklModelHeader describes. */
-#define PVKL_MODEL_VERSION 5
+#define PVKL_MODEL_VERSION 6
 
 /** @brief Value of an index that names nothing: a mesh without a material or a skin, a material without a texture, a node without a parent. */
 #define PVKL_NONE 0xFFFFFFFFu
@@ -4257,23 +4257,31 @@ typedef enum PvklInterpolation {
     PVKL_INTERPOLATION_LINEAR = 1  /**< A blend of the two keys by time; a rotation is blended along the shorter arc. */
 } PvklInterpolation;
 
-/** @brief One animated member of one node in a clip: keys of a time and a value. Part of the model file. */
+/** @brief One animated member of one node in a clip: keys of a time and a value. Part of a clip's range of the model file, read by pvklLoadClip(). */
 typedef struct PvklChannel {
     uint32_t          node;          /**< Index into PvklModel::nodes. */
     PvklChannelPath   path;          /**< The member the keys replace. */
     PvklInterpolation interpolation; /**< Between keys. A glTF CUBICSPLINE channel is stored as PVKL_INTERPOLATION_LINEAR without its tangents. */
     uint32_t          keyCount;      /**< Keys of the channel, at least 1. */
-    uint32_t          timesOffset;   /**< Bytes from PvklModel::file to @c keyCount floats: each key's time in seconds, rising. */
-    uint32_t          valuesOffset;  /**< Bytes from PvklModel::file to @c keyCount values of 3 or 4 floats, see PvklChannelPath. */
+    uint32_t          timesOffset;   /**< Bytes from PvklLoadedClip::channels to @c keyCount floats: each key's time in seconds, rising. */
+    uint32_t          valuesOffset;  /**< Bytes from PvklLoadedClip::channels to @c keyCount values of 3 or 4 floats, see PvklChannelPath. */
 } PvklChannel;
 
-/** @brief A glTF animation. Part of the model file. */
+/** @brief A glTF animation as the model file lists it: the name, the duration and where the clip's channels and keys lie in the file. Part of the model file. */
 typedef struct PvklClip {
     char     name[PVKL_MAX_NAME]; /**< The glTF name, zero terminated; empty for an animation without one. */
     float    duration;            /**< Time of the clip's last key, in seconds. */
     uint32_t channelCount;        /**< Channels of the clip. */
-    uint32_t channelsOffset;      /**< Bytes from PvklModel::file to @c channelCount PvklChannel. */
+    uint32_t offset;              /**< Bytes from the start of the file to the clip's range: @c channelCount PvklChannel, then each channel's times and values. */
+    uint32_t size;                /**< Bytes of the clip's range, a multiple of 16: the bytes pvklLoadClip() reads into EE RAM. */
 } PvklClip;
+
+/** @brief A clip read by pvklLoadClip(): the clip's channels and keys in one block of EE RAM. */
+typedef struct PvklLoadedClip {
+    float              duration;     /**< PvklClip::duration. */
+    uint32_t           channelCount; /**< Elements of @c channels. */
+    const PvklChannel *channels;     /**< The start of the block, PvklClip::size bytes: the channels, then the keys their offsets point to. */
+} PvklLoadedClip;
 
 /** @brief A texture as the model file stores one. Read by pvklLoadModel(), which fills a PvklTexture from each. */
 typedef struct PvklModelTexture {
@@ -4295,10 +4303,11 @@ typedef struct PvklModelTexture {
  *
  * | Part of the file | Holds | Where pvklLoadModel() reads the part to |
  * | --- | --- | --- |
- * | Bytes 0 to @c headSize | This header, the PvklMesh, PvklMaterial, PvklModelTexture, PvklNode, PvklSkin and PvklClip arrays, and each skin's and each clip's data | One block of EE RAM, PvklModel::file |
+ * | Bytes 0 to @c headSize | This header, the PvklMesh, PvklMaterial, PvklModelTexture, PvklNode, PvklSkin and PvklClip arrays, and each skin's data | One block of EE RAM, PvklModel::file |
  * | @c vertexOffset, @c vertexSize bytes | Every mesh's vertex attributes | PvklModel::vertexBuffer |
  * | @c indexOffset, @c indexSize bytes | Every mesh's 16-bit indices | PvklModel::indexBuffer |
- * | The rest | Each texture's texels and color table | Each PvklTexture's staging buffers |
+ * | After the indices | Each texture's texels and color table | Each PvklTexture's staging buffers |
+ * | PvklClip::offset, PvklClip::size bytes, after the textures | Each clip's channels and keys | Not read by pvklLoadModel(); pvklLoadClip() reads one clip into a block of EE RAM, PvklLoadedClip::channels |
  *
  * Every number is little-endian. An offset of an array is in bytes from the
  * start of the file.
@@ -4365,7 +4374,7 @@ typedef struct PvklModel {
     uint32_t               skinCount;     /**< Elements of @c skins. */
     const PvklSkin        *skins;         /**< The glTF skins. */
     uint32_t               clipCount;     /**< Elements of @c clips. */
-    const PvklClip        *clips;         /**< The glTF animations. */
+    const PvklClip        *clips;         /**< The glTF animations: each clip's name, duration and range of the file. pvklLoadClip() reads a clip's channels and keys. */
     PvkBuffer              vertexBuffer;  /**< Every mesh's vertex attributes, in EE RAM. */
     PvkDeviceMemory        vertexMemory;  /**< EE RAM of @c vertexBuffer. */
     PvkBuffer              indexBuffer;   /**< Every mesh's indices, PVK_INDEX_TYPE_UINT16, in EE RAM; NULL when no mesh has indices. */
@@ -4434,7 +4443,8 @@ typedef struct PvklModel {
  * and each texture's texels and color table straight into staging buffers.
  * For each texture the call creates the image and the color table in GS
  * VRAM and the image view. The texels reach GS VRAM with
- * pvklUploadModelTextures(). The application creates the pipelines, the
+ * pvklUploadModelTextures(). The clips' channels and keys stay in the
+ * file until pvklLoadClip(). The application creates the pipelines, the
  * samplers and the descriptor sets and records the draws.
  *
  * @param physicalDevice The physical device.
@@ -4485,6 +4495,37 @@ void pvklFreeModelStaging(PvklModel *model);
  * A NULL @p model or one already freed is ignored.
  */
 void pvklFreeModel(PvklModel *model);
+
+/**
+ * @brief Reads one clip's channels and keys from a model file into one block of EE RAM.
+ *
+ * Only the clip's range of the file, PvklClip::size bytes from
+ * PvklClip::offset, is read; the block holds nothing else.
+ * pvklFreeClip() frees the block. A clip takes EE RAM from pvklLoadClip()
+ * to pvklFreeClip() and none before or after; the model needs none of the
+ * clip's bytes in between.
+ *
+ * @param model A model read by pvklLoadModel().
+ * @param path  The file @p model was read from, see @ref paths.
+ * @param clip  Index into PvklModel::clips.
+ * @param[out] loaded Filled in on success; zeroed on failure. Released with pvklFreeClip().
+ * @return PVK_SUCCESS; PVK_ERROR_INITIALIZATION_FAILED when the file cannot be
+ *         opened or read; PVK_ERROR_FORMAT_NOT_SUPPORTED when the file's
+ *         header differs from PvklModel::file's, or when a channel names a
+ *         node outside PvklModel::nodes, has no keys, or has an offset
+ *         that points outside the clip's range;
+ *         PVK_ERROR_OUT_OF_HOST_MEMORY; or PVK_ERROR_VALIDATION_FAILED for a
+ *         NULL argument or @p clip not below PvklModel::clipCount. The
+ *         reason is printed.
+ */
+PvkResult pvklLoadClip(const PvklModel *model, const char *path, uint32_t clip, PvklLoadedClip *loaded);
+
+/**
+ * @brief Frees the block of EE RAM of a clip read by pvklLoadClip() and zeroes the structure.
+ *
+ * A NULL @p loaded or one already freed is ignored.
+ */
+void pvklFreeClip(PvklLoadedClip *loaded);
 
 /**
  * @brief Finds the material of a model by its glTF name.

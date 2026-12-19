@@ -1783,7 +1783,7 @@ int main(int argc, char **argv)
     cgltf_data *data = NULL;
     PvklModelHeader header;
     PvklMesh *meshes = NULL;
-    Buf head = { 0 };
+    Buf head = { 0 }, clipData = { 0 };
     uint32_t meshCount = 0, i, at;
     cgltf_size k, j;
     FILE *f;
@@ -1985,11 +1985,13 @@ int main(int argc, char **argv)
         memcpy(head.p + header.skinOffset + k * sizeof(PvklSkin), &s, sizeof(s));
     }
 
+    /* Each clip's range, written after the textures: the channels, then their keys. */
     header.clipCount  = (uint32_t)data->animations_count;
     header.clipOffset = buf_reserve(&head, data->animations_count * sizeof(PvklClip));
     for (k = 0; k < data->animations_count; k++) {
         const cgltf_animation *src = &data->animations[k];
         PvklChannel *channels = xalloc(src->channels_count * sizeof(PvklChannel));
+        Buf keyData = { 0 };
         PvklClip clip;
 
         memset(&clip, 0, sizeof(clip));
@@ -2030,14 +2032,14 @@ int main(int argc, char **argv)
             out->node          = nodeOrder[ch->target_node - data->nodes];
             out->interpolation = s->interpolation == cgltf_interpolation_type_step ? PVKL_INTERPOLATION_STEP : PVKL_INTERPOLATION_LINEAR;
             out->keyCount      = keys;
-            out->timesOffset   = buf_add(&head, times, (size_t)keys * 4);
-            out->valuesOffset  = (uint32_t)head.n;
+            out->timesOffset   = buf_add(&keyData, times, (size_t)keys * 4);
+            out->valuesOffset  = (uint32_t)keyData.n;
             for (n = 0; n < keys; n++) {
                 /* a cubic spline key is in-tangent, value, out-tangent */
                 float *v = values + ((size_t)n * per + (per == 3)) * comps;
                 if (comps == 4)
                     normalize_quat(v);
-                buf_add(&head, v, comps * 4);
+                buf_add(&keyData, v, comps * 4);
                 if (times[n] > clip.duration)
                     clip.duration = times[n];
             }
@@ -2045,8 +2047,17 @@ int main(int argc, char **argv)
             free(values);
             clip.channelCount++;
         }
-        clip.channelsOffset = buf_add(&head, channels, clip.channelCount * sizeof(PvklChannel));
+        /* the keys follow the channels, so their offsets move past the channel array */
+        for (j = 0; j < clip.channelCount; j++) {
+            channels[j].timesOffset  += clip.channelCount * (uint32_t)sizeof(PvklChannel);
+            channels[j].valuesOffset += clip.channelCount * (uint32_t)sizeof(PvklChannel);
+        }
+        clip.offset = buf_add(&clipData, channels, clip.channelCount * sizeof(PvklChannel));
+        buf_add(&clipData, keyData.p, keyData.n);
+        buf_align(&clipData, 16);
+        clip.size = (uint32_t)(clipData.n - clip.offset);
         free(channels);
+        free(keyData.p);
         memcpy(head.p + header.clipOffset + k * sizeof(PvklClip), &clip, sizeof(clip));
     }
     buf_align(&head, 16);
@@ -2070,6 +2081,11 @@ int main(int argc, char **argv)
         }
         memcpy(head.p + header.textureOffset + i * sizeof(PvklModelTexture), t, sizeof(*t));
     }
+    for (k = 0; k < header.clipCount; k++) {
+        PvklClip *clip = (PvklClip *)(head.p + header.clipOffset + k * sizeof(PvklClip));
+        clip->offset += at;
+    }
+    at += (uint32_t)clipData.n;
     header.fileSize = at;
     memcpy(head.p, &header, sizeof(header));
 
@@ -2089,6 +2105,7 @@ int main(int argc, char **argv)
             fwrite(zero, 1, ((t->colorTableSize + 15) & ~15u) - t->colorTableSize, f);
         }
     }
+    fwrite(clipData.p, 1, clipData.n, f);
     if (ferror(f) || fclose(f))
         die("cannot write %s", output);
 
