@@ -4580,9 +4580,9 @@ void pvklSampleAnimation(const PvklModel *model, const PvklLoadedClip *clip, flo
  *
  * | State                       | What pvklPlayerUpdate() does |
  * |-----------------------------|------------------------------|
- * | PVKL_PLAYER_STATE_STOPPED   | Sets PvklAnimationPlayer::time to 0 and samples there |
- * | PVKL_PLAYER_STATE_PLAYING   | Advances the time, then samples |
- * | PVKL_PLAYER_STATE_PAUSED    | Samples at the time as it is |
+ * | PVKL_PLAYER_STATE_STOPPED   | Sets PvklAnimationPlayer::time and PvklAnimationPlayer::fadeRemaining to 0 and samples at time 0 |
+ * | PVKL_PLAYER_STATE_PLAYING   | Advances the time and the fade, then samples |
+ * | PVKL_PLAYER_STATE_PAUSED    | Samples at the time as it is; a fade holds where it is |
  */
 typedef enum PvklPlayerState {
     PVKL_PLAYER_STATE_STOPPED = 0, /**< At the first frame of the clip. */
@@ -4604,7 +4604,8 @@ typedef enum PvklPlayerState {
  * | Seek    | @c time |
  * | Speed   | @c speed |
  * | Looping | @c loop |
- * | Change clip | @c clip, and @c time for where in the new clip to start |
+ * | Change clip at once | @c clip, and @c time for where in the new clip to start |
+ * | Change clip with a fade | pvklPlayerCrossfade() |
  *
  * Each drawn model has a player of its own; players can share one
  * PvklLoadedClip.
@@ -4615,6 +4616,7 @@ typedef struct PvklAnimationPlayer {
     float                 time;  /**< Seconds from the start of the clip, 0 to PvklLoadedClip::duration after each pvklPlayerUpdate(). */
     float                 speed; /**< Seconds of the clip per second of elapsed time: 1 is the clip's own speed, 0.5 half, 2 double; below 0 the clip plays backward. */
     uint32_t              loop;  /**< Nonzero: past an end the time wraps to the other end. 0: the time stops at the end and @c state becomes PVKL_PLAYER_STATE_PAUSED. */
+    float                 fadeRemaining; /**< Seconds left of a fade started by pvklPlayerCrossfade(); 0 when no fade is running. */
 } PvklAnimationPlayer;
 
 /**
@@ -4630,14 +4632,25 @@ typedef struct PvklAnimationPlayer {
  * duration is brought inside in the same way. A clip of duration 0 stays
  * at time 0.
  *
+ * While PvklAnimationPlayer::fadeRemaining is above 0, @p nodes holds the
+ * pose the previous update wrote, and each update moves that pose toward
+ * the clip's pose at the new time by @p elapsed / fadeRemaining of the
+ * way, then lowers fadeRemaining by @p elapsed. The fade reaches the clip's
+ * pose when fadeRemaining reaches 0, and a pose that started still blends
+ * evenly over the fade. The blend is per node: translation and scale by
+ * the fraction, rotation along the shorter arc. The world matrices are
+ * worked out from the blended @p nodes, as pvklSampleAnimation() works
+ * them out. @p elapsed is real time; PvklAnimationPlayer::speed does not
+ * change the fade's length.
+ *
  * A NaN or an infinity in @p elapsed, PvklAnimationPlayer::speed or
  * PvklAnimationPlayer::time is taken as 0. The function allocates no
  * memory.
  *
  * @param model   A model read by pvklLoadModel().
- * @param player  The drawn model's player; PvklAnimationPlayer::time and @c state are updated.
+ * @param player  The drawn model's player; PvklAnimationPlayer::time, @c state and @c fadeRemaining are updated.
  * @param elapsed Seconds since the previous update, such as 1/60 at 60 frames a second.
- * @param[out] nodes PvklModel::nodeCount elements, see pvklSampleAnimation().
+ * @param[in,out] nodes PvklModel::nodeCount elements, see pvklSampleAnimation(); during a fade, the previous update's pose is read from them.
  * @param[out] worldMatrices PvklModel::nodeCount matrices, 16-byte aligned, see pvklSampleAnimation().
  *
  * A NULL argument, a NULL or freed PvklAnimationPlayer::clip or a state
@@ -4645,6 +4658,33 @@ typedef struct PvklAnimationPlayer {
  */
 void pvklPlayerUpdate(const PvklModel *model, PvklAnimationPlayer *player, float elapsed, PvklNodePose *nodes,
                       float (*worldMatrices)[16]);
+
+/**
+ * @brief Changes a player's clip over a set time: the pose last drawn blends into the new clip's pose by @p duration seconds.
+ *
+ * Sets PvklAnimationPlayer::clip to @p clip, PvklAnimationPlayer::time to
+ * @p time and PvklAnimationPlayer::fadeRemaining to @p duration; the next
+ * pvklPlayerUpdate() calls carry out the fade. The old clip is not sampled
+ * again: the fade starts from the pose in the @c nodes array the player's
+ * updates write. A crossfade during a fade starts from the pose the last
+ * update wrote, so the model does not jump. PvklAnimationPlayer::state,
+ * @c speed and @c loop are kept; the application writes them for the new
+ * clip.
+ *
+ * A @p duration of 0 or below, a NaN or an infinity changes the clip at
+ * once. The player's @c nodes array must hold a pose written by
+ * pvklPlayerUpdate() before a fade starts; before the first update,
+ * PvklAnimationPlayer::clip is set directly instead.
+ *
+ * @param player   The drawn model's player.
+ * @param clip     A clip read by pvklLoadClip(); may be the clip already playing, to restart it with a fade.
+ * @param time     Seconds into @p clip to start from.
+ * @param duration Seconds the fade lasts.
+ *
+ * A NULL @p player, a NULL or freed @p clip changes nothing; the reason is
+ * printed.
+ */
+void pvklPlayerCrossfade(PvklAnimationPlayer *player, const PvklLoadedClip *clip, float time, float duration);
 
 /**
  * @brief Finds the material of a model by its glTF name.

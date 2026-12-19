@@ -840,14 +840,43 @@ static int is_finite(float f)
     return (bits & 0x7f800000u) != 0x7f800000u;
 }
 
+/* out = a blended toward b by f, 0 to 1: 3 floats linearly, or a rotation along the shorter arc. out may be a. */
+static void blend(float *out, const float *a, const float *b, float f, uint32_t n)
+{
+    float wa = 1.0f - f, wb = f, dot, len;
+    uint32_t i;
+
+    if (n == 4) {
+        float sign = 1.0f;
+
+        dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+        if (dot < 0.0f) {                                   /* q and -q are one rotation: take the shorter arc */
+            dot = -dot;
+            sign = -1.0f;
+        }
+        if (dot < 0.9995f) {                                /* slerp; nearly equal rotations blend linearly */
+            float angle = acosf(dot), s = sinf(angle);
+            wa = sinf((1.0f - f) * angle) / s;
+            wb = sinf(f * angle) / s;
+        }
+        wb *= sign;
+    }
+    for (i = 0; i < n; i++)
+        out[i] = wa * a[i] + wb * b[i];
+    if (n == 4) {
+        len = sqrtf(out[0] * out[0] + out[1] * out[1] + out[2] * out[2] + out[3] * out[3]);
+        for (i = 0; i < 4; i++)
+            out[i] /= len;
+    }
+}
+
 /* The channel's value at time t into out: 3 floats, or 4 for a rotation. */
 static void sample_channel(const PvklLoadedClip *clip, const PvklChannel *ch, float t, float *out)
 {
     const float *times = (const float *)((const uint8_t *)clip->channels + ch->timesOffset);
     const float *values = (const float *)((const uint8_t *)clip->channels + ch->valuesOffset);
-    uint32_t n = ch->path == PVKL_CHANNEL_PATH_ROTATION ? 4 : 3, lo = 0, hi = ch->keyCount - 1, i;
-    const float *a, *b;
-    float f, dot, wa, wb, len;
+    uint32_t n = ch->path == PVKL_CHANNEL_PATH_ROTATION ? 4 : 3, lo = 0, hi = ch->keyCount - 1;
+    float f;
 
     if (t <= times[0] || ch->keyCount == 1) {
         memcpy(out, values, n * sizeof(float));
@@ -864,56 +893,31 @@ static void sample_channel(const PvklLoadedClip *clip, const PvklChannel *ch, fl
         else
             hi = mid;
     }
-    a = values + lo * n;
-    b = values + hi * n;
     f = times[hi] > times[lo] ? (t - times[lo]) / (times[hi] - times[lo]) : 0.0f;
-    if (ch->interpolation == PVKL_INTERPOLATION_STEP || f == 0.0f) {
-        memcpy(out, a, n * sizeof(float));
-        return;
-    }
-    wa = 1.0f - f;
-    wb = f;
-    if (n == 4) {
-        dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
-        if (dot < 0.0f) {                                   /* q and -q are one rotation: take the shorter arc */
-            dot = -dot;
-            wb = -wb;
-        }
-        if (dot < 0.9995f) {                                /* slerp; nearly equal keys blend linearly */
-            float angle = acosf(dot), s = sinf(angle);
-            wa = sinf(wa * angle) / s;
-            wb = (wb < 0.0f ? -1.0f : 1.0f) * sinf(f * angle) / s;
-        }
-    }
-    for (i = 0; i < n; i++)
-        out[i] = wa * a[i] + wb * b[i];
-    if (n == 4) {
-        len = sqrtf(out[0] * out[0] + out[1] * out[1] + out[2] * out[2] + out[3] * out[3]);
-        for (i = 0; i < 4; i++)
-            out[i] /= len;
-    }
+    if (ch->interpolation == PVKL_INTERPOLATION_STEP || f == 0.0f)
+        memcpy(out, values + lo * n, n * sizeof(float));
+    else
+        blend(out, values + lo * n, values + hi * n, f, n);
 }
 
-void pvklSampleAnimation(const PvklModel *model, const PvklLoadedClip *clip, float time, PvklNodePose *nodes,
-                         float (*worldMatrices)[16])
+/* Every channel names a node of the model; who names the caller in the message. */
+static int check_clip_nodes(const PvklModel *model, const PvklLoadedClip *clip, const char *who)
 {
-    MATRIX local;
     uint32_t i;
 
-    if (!model || !model->nodes || !clip || !clip->channels || !nodes || !worldMatrices) {
-        pvk_error("pvklSampleAnimation: model, nodes and worldMatrices must not be NULL and clip must be loaded by pvklLoadClip\n");
-        return;
-    }
     for (i = 0; i < clip->channelCount; i++)
         if (clip->channels[i].node >= model->nodeCount) {
-            pvk_error("pvklSampleAnimation: channel %u names node %u, the model has %u nodes\n", (unsigned)i,
+            pvk_error("%s: channel %u names node %u, the model has %u nodes\n", who, (unsigned)i,
                       (unsigned)clip->channels[i].node, (unsigned)model->nodeCount);
-            return;
+            return 0;
         }
-    if (!is_finite(time) || time < 0.0f)
-        time = 0.0f;
-    if (time > clip->duration)
-        time = clip->duration;
+    return 1;
+}
+
+/* Each node's translation, rotation and scale at time, 0 to the clip's duration. */
+static void sample_nodes(const PvklModel *model, const PvklLoadedClip *clip, float time, PvklNodePose *nodes)
+{
+    uint32_t i;
 
     for (i = 0; i < model->nodeCount; i++) {
         memcpy(nodes[i].translation, model->nodes[i].translation, sizeof(nodes[i].translation));
@@ -928,6 +932,13 @@ void pvklSampleAnimation(const PvklModel *model, const PvklLoadedClip *clip, flo
                        ch->path == PVKL_CHANNEL_PATH_TRANSLATION ? p->translation :
                        ch->path == PVKL_CHANNEL_PATH_ROTATION    ? p->rotation : p->scale);
     }
+}
+
+/* Each node's world matrix: the node's own matrix, then the parent's, parents first. */
+static void world_matrices(const PvklModel *model, const PvklNodePose *nodes, float (*worldMatrices)[16])
+{
+    MATRIX local;
+    uint32_t i;
 
     for (i = 0; i < model->nodeCount; i++) {
         const PvklNodePose *p = &nodes[i];
@@ -957,13 +968,32 @@ void pvklSampleAnimation(const PvklModel *model, const PvklLoadedClip *clip, flo
     }
 }
 
+void pvklSampleAnimation(const PvklModel *model, const PvklLoadedClip *clip, float time, PvklNodePose *nodes,
+                         float (*worldMatrices)[16])
+{
+    if (!model || !model->nodes || !clip || !clip->channels || !nodes || !worldMatrices) {
+        pvk_error("pvklSampleAnimation: model, nodes and worldMatrices must not be NULL and clip must be loaded by pvklLoadClip\n");
+        return;
+    }
+    if (!check_clip_nodes(model, clip, "pvklSampleAnimation"))
+        return;
+    if (!is_finite(time) || time < 0.0f)
+        time = 0.0f;
+    if (time > clip->duration)
+        time = clip->duration;
+    sample_nodes(model, clip, time, nodes);
+    world_matrices(model, nodes, worldMatrices);
+}
+
 void pvklPlayerUpdate(const PvklModel *model, PvklAnimationPlayer *player, float elapsed, PvklNodePose *nodes,
                       float (*worldMatrices)[16])
 {
     PvklPlayerState state;
-    float duration, time, step;
+    PvklNodePose *target;
+    float duration, time, step, fade, advance, f;
+    uint32_t i;
 
-    if (!model || !player || !player->clip || !player->clip->channels || !nodes || !worldMatrices) {
+    if (!model || !model->nodes || !player || !player->clip || !player->clip->channels || !nodes || !worldMatrices) {
         pvk_error("pvklPlayerUpdate: model, player, nodes and worldMatrices must not be NULL and the player's clip must be loaded by pvklLoadClip\n");
         return;
     }
@@ -971,12 +1001,17 @@ void pvklPlayerUpdate(const PvklModel *model, PvklAnimationPlayer *player, float
         pvk_error("pvklPlayerUpdate: state %u is not a PvklPlayerState\n", (unsigned)player->state);
         return;
     }
+    if (!check_clip_nodes(model, player->clip, "pvklPlayerUpdate"))
+        return;
     state    = player->state;
     duration = player->clip->duration;
     time     = is_finite(player->time) ? player->time : 0.0f;
-    if (state == PVKL_PLAYER_STATE_STOPPED)
+    fade     = is_finite(player->fadeRemaining) && player->fadeRemaining > 0.0f ? player->fadeRemaining : 0.0f;
+    advance  = state == PVKL_PLAYER_STATE_PLAYING && is_finite(elapsed) && elapsed > 0.0f ? elapsed : 0.0f;
+    if (state == PVKL_PLAYER_STATE_STOPPED) {
         time = 0.0f;
-    else if (state == PVKL_PLAYER_STATE_PLAYING && is_finite(elapsed) && is_finite(player->speed)) {
+        fade = 0.0f;
+    } else if (state == PVKL_PLAYER_STATE_PLAYING && is_finite(elapsed) && is_finite(player->speed)) {
         step = elapsed * player->speed;
         if (is_finite(step) && is_finite(time + step))
             time += step;
@@ -996,7 +1031,34 @@ void pvklPlayerUpdate(const PvklModel *model, PvklAnimationPlayer *player, float
     }
     player->time  = time;
     player->state = state;
-    pvklSampleAnimation(model, player->clip, time, nodes, worldMatrices);
+    if (fade == 0.0f) {
+        player->fadeRemaining = 0.0f;
+        sample_nodes(model, player->clip, time, nodes);
+        world_matrices(model, nodes, worldMatrices);
+        return;
+    }
+    /* The clip's pose goes in the world matrices' memory, 64 bytes a node; nodes keeps the last pose drawn. */
+    target = (PvklNodePose *)worldMatrices;
+    sample_nodes(model, player->clip, time, target);
+    f = fade - advance <= fade * 1e-4f ? 1.0f : advance / fade;  /* f of the way now leaves fade - advance; rounding ends it */
+    for (i = 0; f > 0.0f && i < model->nodeCount; i++) {   /* no time passed: the last pose as it was */
+        blend(nodes[i].translation, nodes[i].translation, target[i].translation, f, 3);
+        blend(nodes[i].rotation, nodes[i].rotation, target[i].rotation, f, 4);
+        blend(nodes[i].scale, nodes[i].scale, target[i].scale, f, 3);
+    }
+    player->fadeRemaining = f == 1.0f ? 0.0f : fade - advance;
+    world_matrices(model, nodes, worldMatrices);
+}
+
+void pvklPlayerCrossfade(PvklAnimationPlayer *player, const PvklLoadedClip *clip, float time, float duration)
+{
+    if (!player || !clip || !clip->channels) {
+        pvk_error("pvklPlayerCrossfade: player must not be NULL and clip must be loaded by pvklLoadClip\n");
+        return;
+    }
+    player->clip          = clip;
+    player->time          = time;
+    player->fadeRemaining = is_finite(duration) && duration > 0.0f ? duration : 0.0f;
 }
 
 uint32_t pvklFindMaterial(const PvklModel *model, const char *name)
