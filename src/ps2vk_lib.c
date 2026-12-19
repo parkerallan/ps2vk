@@ -1061,6 +1061,32 @@ void pvklPlayerCrossfade(PvklAnimationPlayer *player, const PvklLoadedClip *clip
     player->fadeRemaining = is_finite(duration) && duration > 0.0f ? duration : 0.0f;
 }
 
+void pvklBlendPoses(const PvklModel *model, const PvklNodePose *a, const PvklNodePose *b, float weight, PvklNodePose *nodes,
+                    float (*worldMatrices)[16])
+{
+    uint32_t i;
+
+    if (!model || !model->nodes || !a || !b || !nodes || !worldMatrices) {
+        pvk_error("pvklBlendPoses: model, a, b, nodes and worldMatrices must not be NULL\n");
+        return;
+    }
+    if (!is_finite(weight) || weight < 0.0f)
+        weight = 0.0f;
+    if (weight > 1.0f)
+        weight = 1.0f;
+    if (weight == 0.0f || weight == 1.0f) {                 /* an end: the pose as it is, no renormalizing */
+        const PvklNodePose *end = weight == 0.0f ? a : b;
+        if (nodes != end)
+            memmove(nodes, end, model->nodeCount * sizeof(PvklNodePose));
+    } else
+        for (i = 0; i < model->nodeCount; i++) {
+            blend(nodes[i].translation, a[i].translation, b[i].translation, weight, 3);
+            blend(nodes[i].rotation, a[i].rotation, b[i].rotation, weight, 4);
+            blend(nodes[i].scale, a[i].scale, b[i].scale, weight, 3);
+        }
+    world_matrices(model, nodes, worldMatrices);
+}
+
 uint32_t pvklFindMaterial(const PvklModel *model, const char *name)
 {
     uint32_t i;

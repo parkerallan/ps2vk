@@ -4687,6 +4687,35 @@ void pvklPlayerUpdate(const PvklModel *model, PvklAnimationPlayer *player, float
 void pvklPlayerCrossfade(PvklAnimationPlayer *player, const PvklLoadedClip *clip, float time, float duration);
 
 /**
+ * @brief Mixes two poses by a weight, node by node, and writes the mixed pose and its world matrices.
+ *
+ * Each node of @p nodes is @p a's node blended toward @p b's by
+ * @p weight: translation and scale by the fraction, rotation along the
+ * shorter arc at unit length. A @p weight of 0 writes @p a as it is and 1
+ * writes @p b as it is; a weight below 0 is taken as 0, above 1 as 1, and a
+ * NaN as 0. The world matrices are worked out from the mixed @p nodes, as
+ * pvklSampleAnimation() works them out.
+ *
+ * @p a and @p b are poses of one model, such as two clips written by
+ * pvklSampleAnimation(). Two looping clips of different lengths blend
+ * without the feet sliding when both are sampled at the same fraction of
+ * their PvklLoadedClip::duration; the application keeps that fraction.
+ *
+ * @p nodes may be @p a or @p b. The function allocates no memory.
+ *
+ * @param model  A model read by pvklLoadModel().
+ * @param a      PvklModel::nodeCount elements: the pose at weight 0.
+ * @param b      PvklModel::nodeCount elements: the pose at weight 1.
+ * @param weight 0 to 1: how far from @p a toward @p b.
+ * @param[out] nodes PvklModel::nodeCount elements: the mixed pose.
+ * @param[out] worldMatrices PvklModel::nodeCount matrices, 16-byte aligned, see pvklSampleAnimation(); may not overlap @p a, @p b or @p nodes.
+ *
+ * A NULL argument writes nothing; the reason is printed.
+ */
+void pvklBlendPoses(const PvklModel *model, const PvklNodePose *a, const PvklNodePose *b, float weight, PvklNodePose *nodes,
+                    float (*worldMatrices)[16]);
+
+/**
  * @brief Finds the material of a model by its glTF name.
  *
  * The name is compared with PvklMaterial::name, upper and lower case
