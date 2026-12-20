@@ -3,7 +3,7 @@ entryPoint = main
 stage = vertex
 codeWords = 348
 convertWord = 72
-clamps = 92
+clamps = 94
 inputLocations = 0 1
 colorOutputLocation = -1
 texcoordOutputLocation = -1
@@ -88,8 +88,9 @@ uniform_bones_vert_Convert:
          mul.xyzw      VF11,VF00,VF00             NOP                                      ; components the format lacks: 0, w = 1
 uniform_bones_vert_body:
 ; shader body
+         NOP                                      move.x        VF05,VF11                  ; line 19: a block element picked at run time
 uniform_bones_vert_Clamp0:
-         maxx.x        VF05,VF11,VF00x            NOP                                      ; line 19: a block element picked at run time
+         maxx.x        VF05,VF05,VF00x            NOP
          NOP                                      loi           0x40e00000                 ; 7
          minii.x       VF05,VF05,I                NOP
          ftoi0.x       VF05,VF05                  NOP

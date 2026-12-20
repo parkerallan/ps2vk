@@ -1,9 +1,9 @@
 name = loop_unrolled.vert
 entryPoint = main
 stage = vertex
-codeWords = 460
+codeWords = 468
 convertWord = 74
-clamps = 102 134 168 202
+clamps = 104 138 174 210
 inputLocations = 0 1 2
 colorOutputLocation = 0
 texcoordOutputLocation = -1
@@ -93,8 +93,9 @@ loop_unrolled_vert_Convert:
          mul.xyzw      VF12,VF00,VF00             NOP                                      ; components the format lacks: 0, w = 1
 loop_unrolled_vert_body:
 ; shader body
+         NOP                                      move.x        VF05,VF12                  ; line 23: a block element picked at run time
 loop_unrolled_vert_Clamp0:
-         maxx.x        VF05,VF12,VF00x            NOP                                      ; line 23: a block element picked at run time
+         maxx.x        VF05,VF05,VF00x            NOP
          NOP                                      loi           0x40e00000                 ; 7
          minii.x       VF05,VF05,I                NOP
          ftoi0.x       VF05,VF05                  NOP
@@ -110,8 +111,9 @@ loop_unrolled_vert_Clamp0:
          maddaz.xyzw   ACC,VF07,VF10z             NOP
          maddw.xyzw    VF05,VF08,VF10w            NOP
          mulx.xyzw     VF05,VF05,VF11x            NOP                                      ; line 23: OpVectorTimesScalar (vector * scalar)
+         NOP                                      move.y        VF06,VF12                  ; line 23: a block element picked at run time
 loop_unrolled_vert_Clamp1:
-         maxx.y        VF06,VF12,VF00x            NOP                                      ; line 23: a block element picked at run time
+         maxx.y        VF06,VF06,VF00x            NOP
          NOP                                      loi           0x40e00000                 ; 7
          minii.y       VF06,VF06,I                NOP
          ftoi0.y       VF06,VF06                  NOP
@@ -128,8 +130,9 @@ loop_unrolled_vert_Clamp1:
          maddw.xyzw    VF06,VF09,VF10w            NOP
          muly.xyzw     VF06,VF06,VF11y            NOP                                      ; line 23: OpVectorTimesScalar (vector * scalar)
          add.xyzw      VF05,VF05,VF06             NOP                                      ; line 23: OpFAdd (addition)
+         NOP                                      move.z        VF06,VF12                  ; line 23: a block element picked at run time
 loop_unrolled_vert_Clamp2:
-         maxx.z        VF06,VF12,VF00x            NOP                                      ; line 23: a block element picked at run time
+         maxx.z        VF06,VF06,VF00x            NOP
          NOP                                      loi           0x40e00000                 ; 7
          minii.z       VF06,VF06,I                NOP
          ftoi0.z       VF06,VF06                  NOP
@@ -146,8 +149,9 @@ loop_unrolled_vert_Clamp2:
          maddw.xyzw    VF06,VF09,VF10w            NOP
          mulz.xyzw     VF06,VF06,VF11z            NOP                                      ; line 23: OpVectorTimesScalar (vector * scalar)
          add.xyzw      VF05,VF05,VF06             NOP                                      ; line 23: OpFAdd (addition)
+         NOP                                      move.w        VF06,VF12                  ; line 23: a block element picked at run time
 loop_unrolled_vert_Clamp3:
-         maxx.w        VF06,VF12,VF00x            NOP                                      ; line 23: a block element picked at run time
+         maxx.w        VF06,VF06,VF00x            NOP
          NOP                                      loi           0x40e00000                 ; 7
          minii.w       VF06,VF06,I                NOP
          ftoi0.w       VF06,VF06                  NOP

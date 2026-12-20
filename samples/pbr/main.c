@@ -7,6 +7,10 @@
  * The material is the sum of the draws pvklGetMaterialDraws() lists, with
  * the vertex shaders of pvklCreateMaterialShaders(). The frame's matrices are
  * in a uniform buffer written every frame; the draws are recorded once.
+ *
+ * Damaged Helmet, from the Khronos glTF Sample Assets: https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/DamagedHelmet
+ * Rebuild and conversion to glTF by ctxwing (CC BY 4.0); earlier version of the model by
+ * theblueturtle_ (CC BY-NC 4.0).
  */
 #include <math.h>
 #include <stdio.h>

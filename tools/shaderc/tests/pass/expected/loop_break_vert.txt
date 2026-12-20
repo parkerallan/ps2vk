@@ -1,9 +1,9 @@
 name = loop_break.vert
 entryPoint = main
 stage = vertex
-codeWords = 380
+codeWords = 384
 convertWord = 70
-clamps = 110
+clamps = 112
 inputLocations = 0
 colorOutputLocation = 0
 texcoordOutputLocation = -1
@@ -96,8 +96,9 @@ loop_break_vert_L15:
          NOP                                      NOP                                      ; VI13 settles
          NOP                                      ibeq          VI13,VI00,loop_break_vert_L17
          NOP                                      NOP                                      ; branch delay slot
+         NOP                                      move.x        VF07,VF06                  ; line 18: a block element picked at run time
 loop_break_vert_Clamp0:
-         maxx.x        VF07,VF06,VF00x            NOP                                      ; line 18: a block element picked at run time
+         maxx.x        VF07,VF07,VF00x            NOP
          NOP                                      loi           0x40400000                 ; 3
          minii.x       VF07,VF07,I                NOP
          ftoi0.x       VF07,VF07                  NOP

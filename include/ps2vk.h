@@ -4127,13 +4127,16 @@ PvkResult pvklGenerateMipmaps(PvklImage *image, uint32_t mipLevels, PvkBufferIma
 #define PVKL_MODEL_MAGIC 0x4D4B5650u
 
 /** @brief The model file layout version PvklModelHeader describes. */
-#define PVKL_MODEL_VERSION 6
+#define PVKL_MODEL_VERSION 7
 
 /** @brief Value of an index that names nothing: a mesh without a material or a skin, a material without a texture, a node without a parent. */
 #define PVKL_NONE 0xFFFFFFFFu
 
 /** @brief Most vertex attributes of a PvklMesh: one of each PvklAttribute. */
 #define PVKL_MAX_MESH_ATTRIBUTES 9
+
+/** @brief Most joints of a PvklMesh: the joint matrices of one draw, 64 bytes each, fill the PVK_MAX_UNIFORM_BYTES of VU1 memory that uniform blocks take. */
+#define PVKL_MAX_MESH_JOINTS (PVK_MAX_UNIFORM_BYTES / 64)
 
 /** @brief Size of the buffer a material's, a node's or a clip's name is kept in: a longer glTF name is cut to PVKL_MAX_NAME - 1 characters. */
 #define PVKL_MAX_NAME 32
@@ -4144,7 +4147,7 @@ typedef enum PvklAttribute {
     PVKL_ATTRIBUTE_NORMAL   = 1, /**< glTF NORMAL: 3 components. */
     PVKL_ATTRIBUTE_TEXCOORD = 2, /**< glTF TEXCOORD_0: 2 components, 0, 0 at the top left texel of the texture. */
     PVKL_ATTRIBUTE_COLOR    = 3, /**< glTF COLOR_0: red, green, blue, alpha; alpha is 1 when the glTF color has 3 components. */
-    PVKL_ATTRIBUTE_JOINTS   = 4, /**< glTF JOINTS_0: 4 indices into PvklSkin's joints. */
+    PVKL_ATTRIBUTE_JOINTS   = 4, /**< glTF JOINTS_0: 4 indices into the mesh's joint list, PvklMesh::jointsOffset; a joint of weight 0 is index 0. */
     PVKL_ATTRIBUTE_WEIGHTS  = 5, /**< glTF WEIGHTS_0: the weight of each of the 4 joints; the 4 weights add up to 1. */
     PVKL_ATTRIBUTE_TANGENT  = 6, /**< glTF TANGENT: the tangent's x, y, z, a unit vector, and w, 1 or -1: the bitangent is cross(normal, tangent) times w. */
     PVKL_ATTRIBUTE_MATERIAL = 7, /**< No glTF attribute: the material's textures read at the vertex. x: red of the occlusion texture; y: green of the metallic-roughness texture, the roughness; z: blue of the metallic-roughness texture, the metallic value. 0 to 1, without the material's factors; 1 for a texture the material lacks. */
@@ -4171,6 +4174,8 @@ typedef struct PvklMesh {
     uint32_t                material;       /**< Index into PvklModel::materials, or PVKL_NONE. */
     uint32_t                node;           /**< Index into PvklModel::nodes of the node the mesh hangs on. */
     uint32_t                skin;           /**< Index into PvklModel::skins, or PVKL_NONE for a mesh without joints. */
+    uint32_t                jointCount;     /**< Joints the mesh's vertices name, at most PVKL_MAX_MESH_JOINTS; 0 for a mesh without a skin. */
+    uint32_t                jointsOffset;   /**< Bytes from PvklModel::file to @c jointCount uint32_t: entry p is the index into the skin's joints of the joint a PVKL_ATTRIBUTE_JOINTS value p names. */
     uint32_t                vertexCount;    /**< Vertices of the mesh, at most 65536. */
     uint32_t                indexCount;     /**< Indices of the mesh, for pvkCmdDrawIndexed(); 0 for a mesh without indices, drawn with pvkCmdDraw(). */
     uint32_t                firstIndex;     /**< The mesh's first index in PvklModel::indexBuffer, counted in indices. */
@@ -4237,9 +4242,9 @@ typedef struct PvklNode {
     float    scale[3];            /**< Scale from the parent. */
 } PvklNode;
 
-/** @brief A glTF skin: the nodes a skinned mesh's PVKL_ATTRIBUTE_JOINTS values name. Part of the model file. */
+/** @brief A glTF skin: the nodes the joint lists of its meshes name, PvklMesh::jointsOffset. Part of the model file. */
 typedef struct PvklSkin {
-    uint32_t jointCount;         /**< Joints of the skin, at most PVK_MAX_UNIFORM_BYTES / 64. */
+    uint32_t jointCount;         /**< Joints of the skin; any number, as tools/meshc splits a skinned primitive into meshes of at most PVKL_MAX_MESH_JOINTS joints. */
     uint32_t jointsOffset;       /**< Bytes from PvklModel::file to @c jointCount uint32_t: joint j's index into PvklModel::nodes. */
     uint32_t inverseBindOffset;  /**< Bytes from PvklModel::file to @c jointCount matrices of 16 floats, column-major: joint j's inverse bind matrix. */
 } PvklSkin;
@@ -4434,7 +4439,7 @@ typedef struct PvklModel {
  * | A material whose PNGs fill different parts of their textures once widened | Not converted: the textures of a material are read with one texture coordinate |
  * | A texture that reads TEXCOORD_1 or higher | Read with TEXCOORD_0; tools/meshc prints a warning |
  * | A material with a normal texture on a primitive without TANGENT | Converted without PVKL_ATTRIBUTE_TANGENT; tools/meshc computes the tangents PVKL_ATTRIBUTE_NORMAL_TEXTURE needs from the triangles |
- * | A skin of more than PVK_MAX_UNIFORM_BYTES / 64 joints | Not converted: the joint matrices of a skin go to VU1 in one uniform buffer |
+ * | A primitive on a node with a skin | Meshes of at most PVKL_MAX_MESH_JOINTS joints each, as a draw's joint matrices fill the uniform area of VU1 memory: the triangles, lines or points are grouped by the joints their vertices weigh, a strip, fan or line strip turned into a list first. Each mesh lists its joints, PvklMesh::jointsOffset, and its PVKL_ATTRIBUTE_JOINTS values index that list; a joint of weight 0 is index 0. A skin may have any number of joints |
  * | A JPEG texture, a primitive of mode LINE_LOOP, compressed vertices | Not converted |
  * | Other attributes, material extensions (KHR_materials_*, KHR_texture_transform), morph targets, cameras, lights | Left out |
  *
@@ -4714,6 +4719,42 @@ void pvklPlayerCrossfade(PvklAnimationPlayer *player, const PvklLoadedClip *clip
  */
 void pvklBlendPoses(const PvklModel *model, const PvklNodePose *a, const PvklNodePose *b, float weight, PvklNodePose *nodes,
                     float (*worldMatrices)[16]);
+
+/**
+ * @brief Writes the joint matrices of a skinned mesh into mapped uniform buffer memory: each joint's world matrix after the joint's inverse bind matrix.
+ *
+ * Matrix p is the joint matrix of the joint a PVKL_ATTRIBUTE_JOINTS value
+ * p names through the mesh's joint list, PvklMesh::jointsOffset: the
+ * joint's inverse bind matrix, PvklSkin::inverseBindOffset, followed by
+ * the world matrix of the joint's node from @p worldMatrices, multiplied
+ * with math3d's matrix_multiply(). A vertex skinned with these matrices,
+ * the sum of each joint's matrix times the position by the joint's weight,
+ * lands in the model's space: the matrix of the node the mesh hangs on is
+ * not applied, as glTF skins leave that matrix out.
+ *
+ * | Mesh | Written to @p data |
+ * | --- | --- |
+ * | A mesh with a skin | PvklMesh::jointCount matrices of 16 floats, column-major, matrix p at byte p * 64: a std140 array of mat4 |
+ * | A mesh without a skin | Nothing |
+ *
+ * tools/meshc gives each mesh at most PVKL_MAX_MESH_JOINTS joints, so one
+ * draw's joint matrices fit the PVK_MAX_UNIFORM_BYTES uniform area of VU1
+ * memory; a vertex shader declares the block as PVKL_MAX_MESH_JOINTS mat4
+ * and reads one per joint index. Each mesh of a skin needs its own buffer
+ * range, since a draw sends the uniform blocks to VU1 when the queue runs
+ * the command buffer, not when the draw is recorded.
+ *
+ * The function allocates no memory.
+ *
+ * @param model A model read by pvklLoadModel().
+ * @param mesh  One of PvklModel::meshes.
+ * @param worldMatrices PvklModel::nodeCount matrices, 16-byte aligned, written by pvklSampleAnimation(), pvklPlayerUpdate() or pvklBlendPoses().
+ * @param[out] data Memory of a uniform buffer mapped by pvkMapMemory(), at the offset of the block: PvklMesh::jointCount * 64 bytes.
+ *
+ * A NULL argument or a @p mesh outside PvklModel::meshes writes nothing;
+ * the reason is printed.
+ */
+void pvklWriteSkinMatrices(const PvklModel *model, const PvklMesh *mesh, const float (*worldMatrices)[16], void *data);
 
 /**
  * @brief Finds the material of a model by its glTF name.
@@ -5065,6 +5106,48 @@ PvkResult pvklCreateMaterialShaders(PvkDevice device, PvkShaderModule *vertex, P
  * @param fragment The PVKL_MATERIAL_FRAGMENT_COUNT fragment modules.
  */
 void pvklDestroyMaterialShaders(PvkDevice device, PvkShaderModule *vertex, PvkShaderModule *fragment);
+
+/** @brief Binding of set 0 that the skinning vertex shader of pvklCreateSkinShaders() reads the joint matrices from: a uniform buffer of PVKL_MAX_MESH_JOINTS mat4, written by pvklWriteSkinMatrices(). */
+#define PVKL_SKIN_BINDING_JOINTS 1
+
+/** @brief The push constants of the skinning vertex shader of pvklCreateSkinShaders(), at offset 0 of the vertex stage: 80 bytes. */
+typedef struct PvklSkinPushConstants {
+    float mvp[16];  /**< Projection times view times the model's place, column-major: element [column * 4 + row]. Applied after the joint matrices, which leave a vertex in the model's space. */
+    float color[4]; /**< Red, green, blue, alpha the texture is multiplied by: 1 leaves the texture as is, such as PvklMaterial::baseColorFactor. */
+} PvklSkinPushConstants;
+
+/**
+ * @brief Creates the shader modules that draw a skinned mesh with its base color texture, from the programs built into the library.
+ *
+ * The vertex module moves each vertex by the mesh's joint matrices and
+ * passes the texture coordinate on; the fragment module multiplies the
+ * texture by PvklSkinPushConstants::color. No light is applied.
+ *
+ * | Input | Where the shaders read it |
+ * | --- | --- |
+ * | Position | Vertex attribute location PVKL_ATTRIBUTE_POSITION |
+ * | Texture coordinate | Vertex attribute location PVKL_ATTRIBUTE_TEXCOORD |
+ * | Joint indices | Vertex attribute location PVKL_ATTRIBUTE_JOINTS: indices into the mesh's joint list |
+ * | Joint weights | Vertex attribute location PVKL_ATTRIBUTE_WEIGHTS |
+ * | Joint matrices | Set 0, binding PVKL_SKIN_BINDING_JOINTS: a uniform buffer range of PVKL_MAX_MESH_JOINTS * 64 bytes, its first PvklMesh::jointCount matrices written by pvklWriteSkinMatrices(), vertex stage |
+ * | Texture | Set 0, binding PVKL_MATERIAL_TEXTURE_BASE_COLOR: a combined image sampler, fragment stage |
+ * | Matrix and color | PvklSkinPushConstants, vertex stage, offset 0 |
+ *
+ * The skinned position is the sum over the 4 joints of the joint's matrix
+ * times the position times the joint's weight, followed by
+ * PvklSkinPushConstants::mvp. A joint index of PVKL_ATTRIBUTE_JOINTS is
+ * taken as a whole number. The joint matrices fill the
+ * PVK_MAX_UNIFORM_BYTES uniform area of VU1 memory, so the matrix and the
+ * color are push constants.
+ *
+ * The modules are destroyed with pvkDestroyShaderModule().
+ *
+ * @param device The device.
+ * @param[out] vertex The skinning vertex module; NULL on failure.
+ * @param[out] fragment The fragment module; NULL on failure.
+ * @return PVK_SUCCESS, PVK_ERROR_VALIDATION_FAILED for a NULL argument, or the error of pvkCreateShaderModule().
+ */
+PvkResult pvklCreateSkinShaders(PvkDevice device, PvkShaderModule *vertex, PvkShaderModule *fragment);
 
 /**
  * @brief Builds a perspective projection matrix for clip space: y down, depth 0 at the near plane and 1 at the far plane.

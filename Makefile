@@ -12,11 +12,12 @@ MATERIAL_SHADERS = src/material/build/pbr_environment_vert.c src/material/build/
                    src/material/build/pbr_lit_vert.c src/material/build/pbr_base_color_frag.c \
                    src/material/build/pbr_emissive_frag.c src/material/build/pbr_environment_frag.c \
                    src/material/build/pbr_composite_frag.c src/material/build/pbr_composite_mask_frag.c src/material/build/pbr_emissive_mask_frag.c \
-                   src/material/build/pbr_metal_frag.c src/material/build/pbr_metal_mask_frag.c
+                   src/material/build/pbr_metal_frag.c src/material/build/pbr_metal_mask_frag.c \
+                   src/material/build/skin_vert.c
 EE_INCS = -Iinclude -I$(PS2SDK)/ports/include
 EE_WARNFLAGS = -Wall -Wextra
 
-all: $(EE_LIB) shaderc fontc clear triangle cube lighting rain rtt water grass gui meshc pbr
+all: $(EE_LIB) shaderc fontc clear triangle cube lighting rain rtt water grass gui meshc pbr skinning
 
 $(EE_OBJS): include/ps2vk.h include/ps2vk_vu1_layout.h src/pvk_internal.h
 
@@ -119,6 +120,9 @@ gui: $(EE_LIB) fontc
 pbr: $(EE_LIB) shaderc meshc
 	$(MAKE) -C samples/pbr
 
+skinning: $(EE_LIB) fontc meshc
+	$(MAKE) -C samples/skinning
+
 test:
 	$(MAKE) -C tools/shaderc test
 
@@ -141,8 +145,9 @@ clean:
 	$(MAKE) -C samples/grass clean
 	$(MAKE) -C samples/gui clean
 	$(MAKE) -C samples/pbr clean
+	$(MAKE) -C samples/skinning clean
 
-.PHONY: all shaderc fontc meshc clear triangle cube lighting rain rtt water grass gui pbr test docs clean
+.PHONY: all shaderc fontc meshc clear triangle cube lighting rain rtt water grass gui pbr skinning test docs clean
 
 # The PS2 build rules come from ps2sdk. `make test` and `make docs` run on the
 # PC alone, so they work without PS2SDK set.

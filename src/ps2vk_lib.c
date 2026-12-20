@@ -505,6 +505,12 @@ static const char *check_model(const PvklModelHeader *h)
             (m->skin != PVKL_NONE && m->skin >= h->skinCount) ||
             m->firstIndex > h->indexSize / 2 || m->indexCount > h->indexSize / 2 - m->firstIndex)
             return "a mesh";
+        if (m->jointCount > PVKL_MAX_MESH_JOINTS || (m->jointCount && m->skin == PVKL_NONE) ||
+            !in_head(h, m->jointsOffset, m->jointCount, 4))
+            return "a mesh's joints";
+        for (k = 0; k < m->jointCount; k++)
+            if (((const uint32_t *)(base + m->jointsOffset))[k] >= skins[m->skin].jointCount)
+                return "a mesh's joints";
         for (k = 0; k < m->attributeCount; k++)
             if (m->vertexOffsets[k] > h->vertexSize ||
                 (uint64_t)m->vertexCount * m->bindings[k].stride > h->vertexSize - m->vertexOffsets[k])
@@ -529,9 +535,13 @@ static const char *check_model(const PvklModelHeader *h)
     for (i = 0; i < h->nodeCount; i++)
         if (nodes[i].parent != PVKL_NONE && nodes[i].parent >= i)
             return "a node";
-    for (i = 0; i < h->skinCount; i++)
+    for (i = 0; i < h->skinCount; i++) {
         if (!in_head(h, skins[i].jointsOffset, skins[i].jointCount, 4) || !in_head(h, skins[i].inverseBindOffset, skins[i].jointCount, 64))
             return "a skin";
+        for (k = 0; k < skins[i].jointCount; k++)
+            if (((const uint32_t *)(base + skins[i].jointsOffset))[k] >= h->nodeCount)
+                return "a skin";
+    }
     for (i = 0; i < h->clipCount; i++)
         if (clips[i].offset > h->fileSize || clips[i].size > h->fileSize - clips[i].offset ||
             (uint64_t)clips[i].channelCount * sizeof(PvklChannel) > clips[i].size)
@@ -1087,6 +1097,35 @@ void pvklBlendPoses(const PvklModel *model, const PvklNodePose *a, const PvklNod
     world_matrices(model, nodes, worldMatrices);
 }
 
+void pvklWriteSkinMatrices(const PvklModel *model, const PvklMesh *mesh, const float (*worldMatrices)[16], void *data)
+{
+    const PvklSkin *skin;
+    const uint32_t *list, *nodes;
+    MATRIX inverseBind, joint;
+    uint32_t p;
+
+    if (!model || !model->meshes || !mesh || !worldMatrices || !data) {
+        pvk_error("pvklWriteSkinMatrices: model, mesh, worldMatrices and data must not be NULL\n");
+        return;
+    }
+    if (mesh < model->meshes || mesh >= model->meshes + model->meshCount) {
+        pvk_error("pvklWriteSkinMatrices: mesh is not one of model's meshes\n");
+        return;
+    }
+    if (mesh->skin == PVKL_NONE || !mesh->jointCount)
+        return;
+    skin  = &model->skins[mesh->skin];
+    list  = (const uint32_t *)((const uint8_t *)model->file + mesh->jointsOffset);
+    nodes = (const uint32_t *)((const uint8_t *)model->file + skin->jointsOffset);
+    for (p = 0; p < mesh->jointCount; p++) {
+        uint32_t j = list[p];
+
+        memcpy(inverseBind, (const uint8_t *)model->file + skin->inverseBindOffset + j * 64, 64);
+        matrix_multiply(joint, inverseBind, (float *)worldMatrices[nodes[j]]);  /* inverse bind, then the joint's world */
+        memcpy((uint8_t *)data + p * 64, joint, 64);
+    }
+}
+
 uint32_t pvklFindMaterial(const PvklModel *model, const char *name)
 {
     uint32_t i;
@@ -1544,6 +1583,7 @@ void pvklGetEnvironmentIrradiance(const void *texels, uint32_t size, float *irra
 #include "material/build/pbr_emissive_vert.c"
 #include "material/build/pbr_lit_vert.c"
 #include "material/build/pbr_metal_vert.c"
+#include "material/build/skin_vert.c"
 #include "material/build/pbr_base_color_frag.c"
 #include "material/build/pbr_emissive_frag.c"
 #include "material/build/pbr_environment_frag.c"
@@ -1619,6 +1659,34 @@ void pvklDestroyMaterialShaders(PvkDevice device, PvkShaderModule *vertex, PvkSh
             pvkDestroyShaderModule(device, fragment[i]);
         fragment[i] = NULL;
     }
+}
+
+PvkResult pvklCreateSkinShaders(PvkDevice device, PvkShaderModule *vertex, PvkShaderModule *fragment)
+{
+    PvkShaderModuleCreateInfo info = {
+        .sType = PVK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = size_pvkl_material_skin_vert,
+        .pCode = (const uint32_t *)pvkl_material_skin_vert,
+    };
+    PvkResult res;
+
+    if (!device || !vertex || !fragment) {
+        pvk_error("pvklCreateSkinShaders: device, vertex or fragment is NULL\n");
+        return PVK_ERROR_VALIDATION_FAILED;
+    }
+    *vertex = NULL;
+    *fragment = NULL;
+    res = pvkCreateShaderModule(device, &info, vertex);
+    if (res != PVK_SUCCESS)
+        return res;
+    /* The material's base color fragment program: the texture at binding 0 times the vertex color. */
+    info.codeSize = size_pvkl_material_pbr_base_color_frag;
+    info.pCode = (const uint32_t *)pvkl_material_pbr_base_color_frag;
+    res = pvkCreateShaderModule(device, &info, fragment);
+    if (res != PVK_SUCCESS) {
+        pvkDestroyShaderModule(device, *vertex);
+        *vertex = NULL;
+    }
+    return res;
 }
 
 void pvklPerspective(float *matrix, float fovY, float aspect, float zNear, float zFar)

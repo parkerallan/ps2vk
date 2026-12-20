@@ -15,7 +15,7 @@
 #include "ps2vk_vu1_layout.h"
 
 /* The file is these structures as the PC lays them out: 4-byte members only. */
-typedef char mesh_size_check[sizeof(PvklMesh) == 348 ? 1 : -1];
+typedef char mesh_size_check[sizeof(PvklMesh) == 356 ? 1 : -1];
 typedef char node_size_check[sizeof(PvklNode) == 76 ? 1 : -1];
 typedef char header_size_check[sizeof(PvklModelHeader) == 80 ? 1 : -1];
 
@@ -1050,11 +1050,14 @@ static float meshRoughness = 1.0f;
 /* A primitive of triangles becomes up to this many meshes, by the roughness of its triangles. */
 #define ROUGHNESS_BANDS 3
 #define ROUGHNESS_ROUNDS 24
+/* The joint list of the meshes emit_mesh() writes next: indices into the skin's joints. */
+static uint32_t meshJoints[PVKL_MAX_MESH_JOINTS], meshJointCount;
 
 /* The meshes one glTF primitive became; each node that carries the primitive gets a copy with its node and skin. */
 typedef struct Geometry {
     const cgltf_primitive *primitive;
     PvklMesh              *meshes;
+    uint32_t             (*joints)[PVKL_MAX_MESH_JOINTS]; /* per mesh: its joint list, PvklMesh::jointCount entries */
     uint32_t               meshCount;
 } Geometry;
 
@@ -1088,12 +1091,15 @@ static void emit_mesh(Geometry *g, PvkPrimitiveTopology topology, float *const *
     int a, c;
 
     g->meshes = realloc(g->meshes, (g->meshCount + 1) * sizeof(PvklMesh));
-    if (!g->meshes)
+    g->joints = realloc(g->joints, (g->meshCount + 1) * sizeof(*g->joints));
+    if (!g->meshes || !g->joints)
         die("out of memory");
+    memcpy(g->joints[g->meshCount], meshJoints, sizeof(meshJoints));
     m = &g->meshes[g->meshCount++];
     memset(m, 0, sizeof(*m));
     m->topology = topology;
     m->material = m->skin = m->node = PVKL_NONE;
+    m->jointCount = meshJointCount;
     m->vertexCount = vertexCount;
     for (c = 0; c < 3; c++) {
         const Fmt *f = attributeFormat[PVKL_ATTRIBUTE_POSITION];
@@ -1408,6 +1414,256 @@ static uint32_t *stripify(const uint32_t *indices, uint32_t indexCount, uint32_t
     return out;
 }
 
+/* Writes a primitive's meshes: triangles with indices as strips by roughness, other indexed primitives with
+ * emit_near(), the rest in runs of at most 65536 vertices. `mode` is the glTF mode, for the error. */
+static void emit_geometry(Geometry *g, PvkPrimitiveTopology topology, uint32_t corners, int mode, float *const *source,
+                          const uint32_t *indices, uint32_t indexCount, uint32_t n, const float *lo, const float *hi,
+                          float roughnessFactor)
+{
+    uint32_t i;
+
+    if (indices && topology == PVK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST) {
+        const float *vm = source[PVKL_ATTRIBUTE_MATERIAL];
+        uint32_t bands = vm ? ROUGHNESS_BANDS : 1, band, *part = xalloc(((size_t)indexCount + 3) * 4);
+        float *smooth = xalloc((size_t)n * sizeof(float)), *sums = xalloc((size_t)n * sizeof(float));
+        uint32_t *counts = xalloc((size_t)n * 4), round;
+
+        /* The bands follow the roughness averaged over neighbors, so few strips are cut. */
+        for (i = 0; vm && i < n; i++)
+            smooth[i] = vm[i * 3 + 1];
+        for (round = 0; vm && round < ROUGHNESS_ROUNDS; round++) {
+            memset(sums, 0, (size_t)n * sizeof(float));
+            memset(counts, 0, (size_t)n * 4);
+            for (i = 0; i + 2 < indexCount; i += 3) {
+                float r = (smooth[indices[i]] + smooth[indices[i + 1]] + smooth[indices[i + 2]]) / 3.0f;
+                int c3;
+                for (c3 = 0; c3 < 3; c3++) {
+                    sums[indices[i + c3]] += r;
+                    counts[indices[i + c3]]++;
+                }
+            }
+            for (i = 0; i < n; i++)
+                if (counts[i])
+                    smooth[i] = sums[i] / (float)counts[i];
+        }
+
+        for (band = 0; band < bands; band++) {
+            uint32_t count = 0, stripCount, *strip;
+            double sum = 0.0;
+
+            for (i = 0; i + 2 < indexCount; i += 3) {
+                float r = vm ? roughnessFactor * (vm[indices[i] * 3 + 1] + vm[indices[i + 1] * 3 + 1] + vm[indices[i + 2] * 3 + 1]) / 3.0f
+                             : meshRoughness;
+                float s = vm ? roughnessFactor * (smooth[indices[i]] + smooth[indices[i + 1]] + smooth[indices[i + 2]]) / 3.0f : r;
+                uint32_t b = (uint32_t)(s * (float)bands);
+
+                if ((b < bands ? b : bands - 1) != band)
+                    continue;
+                memcpy(part + count, indices + i, 3 * 4);
+                count += 3;
+                sum += r;
+            }
+            if (!count)
+                continue;
+            meshRoughness = (float)(sum / (count / 3));
+            strip = stripify(part, count, &stripCount);
+            if (stripCount)
+                emit_near(g, PVK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, 0, source, strip, stripCount, n, lo, hi, 1);
+            free(strip);
+        }
+        free(part); free(smooth); free(sums); free(counts);
+    } else if (indices && topology != PVK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) {
+        emit_near(g, topology, corners, source, indices, indexCount, n, lo, hi, 0);
+    } else if (n <= 65536) {
+        uint16_t *small = xalloc((size_t)indexCount * 2);
+        for (i = 0; i < indexCount; i++)
+            small[i] = (uint16_t)indices[i];
+        emit_mesh(g, topology, source, NULL, n, small, indexCount, lo, hi);
+        free(small);
+    } else if (!corners || indices) {
+        die("a primitive of mode %d has %u vertices; only triangles, lines and points are split at 65536", mode, (unsigned)n);
+    } else {
+        /* Without indices: meshes of 65535 or 65536 vertices, whole triangles, lines or points each. */
+        uint32_t step = 65536 - 65536 % corners, at;
+        uint32_t *remap = xalloc(65536 * 4);
+
+        for (at = 0; at < n - n % corners; at += step) {
+            uint32_t count = n - n % corners - at < step ? n - n % corners - at : step;
+            for (i = 0; i < count; i++)
+                remap[i] = at + i;
+            emit_mesh(g, topology, source, remap, count, NULL, 0, lo, hi);
+        }
+        free(remap);
+    }
+}
+
+/* A vertex's joints of weight above 0, or all 4 without WEIGHTS_0, added to set[] once each; returns the new count. */
+static uint32_t vertex_joints(float *const *source, uint32_t v, uint32_t *set, uint32_t count)
+{
+    const float *w = source[PVKL_ATTRIBUTE_WEIGHTS];
+    uint32_t c, k;
+
+    for (c = 0; c < 4; c++) {
+        uint32_t j = (uint32_t)source[PVKL_ATTRIBUTE_JOINTS][(size_t)v * 4 + c];
+        if (w && !(w[(size_t)v * 4 + c] > 0.0f))
+            continue;
+        for (k = 0; k < count && set[k] != j; k++)
+            ;
+        if (k == count)
+            set[count++] = j;
+    }
+    return count;
+}
+
+/* The joints of one triangle, line or point: up to 12, rising, the rest UINT32_MAX. */
+typedef struct UnitJoints {
+    uint32_t joint[12];
+    uint32_t count;
+    uint32_t unit;
+} UnitJoints;
+
+static int by_joints(const void *x, const void *y)
+{
+    const UnitJoints *a = x, *b = y;
+    int k;
+
+    for (k = 0; k < 12; k++)
+        if (a->joint[k] != b->joint[k])
+            return a->joint[k] < b->joint[k] ? -1 : 1;
+    return a->unit < b->unit ? -1 : a->unit > b->unit;
+}
+
+static int by_value(const void *x, const void *y)
+{
+    uint32_t a = *(const uint32_t *)x, b = *(const uint32_t *)y;
+    return a < b ? -1 : a > b;
+}
+
+/* Writes a skinned primitive as meshes of at most PVKL_MAX_MESH_JOINTS joints: strips and fans become lists, the
+ * triangles, lines or points that use the same joints go together, and each group takes the group that adds the
+ * fewest joints next. Each group's JOINTS values are rewritten as indices into the group's joint list. */
+static void emit_skinned(Geometry *g, PvkPrimitiveTopology topology, uint32_t corners, int mode, float **source,
+                         const uint32_t *indices, uint32_t indexCount, uint32_t n, const float *lo, const float *hi,
+                         float roughnessFactor, uint32_t jointCount)
+{
+    uint32_t count = indices ? indexCount : n, unit = corners, units = 0, u, k, c, i, left, part = 0;
+    PvkPrimitiveTopology list = topology;
+    float *original = source[PVKL_ATTRIBUTE_JOINTS], *joints = xalloc((size_t)n * 4 * sizeof(float));
+    float mean = meshRoughness;
+    uint32_t *vertex, *slot = xalloc((size_t)jointCount * 4), *mark = xalloc((size_t)jointCount * 4);
+    uint32_t *setStart, *setDone, setCount = 0, *chosen;
+    UnitJoints *uj;
+
+#define AT(x) (indices ? indices[x] : (x))
+    if (!corners) {
+        unit = topology == PVK_PRIMITIVE_TOPOLOGY_LINE_STRIP ? 2 : 3;
+        list = unit == 2 ? PVK_PRIMITIVE_TOPOLOGY_LINE_LIST : PVK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    }
+    vertex = xalloc(((size_t)count * 3 + 3) * 4);
+    if (corners) {
+        for (units = 0; (units + 1) * unit <= count; units++)
+            for (c = 0; c < unit; c++)
+                vertex[units * unit + c] = AT(units * unit + c);
+    } else if (unit == 2) {
+        for (k = 0; k + 1 < count; k++, units++) {
+            vertex[units * 2]     = AT(k);
+            vertex[units * 2 + 1] = AT(k + 1);
+        }
+    } else {
+        for (k = 0; k + 2 < count; k++, units++) {
+            int fan = topology == PVK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN;
+            vertex[units * 3]     = fan ? AT(0) : AT(k + (k & 1));
+            vertex[units * 3 + 1] = fan ? AT(k + 1) : AT(k + 1 - (k & 1));
+            vertex[units * 3 + 2] = AT(k + 2);
+        }
+    }
+#undef AT
+
+    uj = xalloc(((size_t)units + 1) * sizeof(UnitJoints));
+    for (u = 0; u < units; u++) {
+        uint32_t set[12], m = 0;
+        for (c = 0; c < unit; c++)
+            m = vertex_joints(source, vertex[u * unit + c], set, m);
+        qsort(set, m, 4, by_value);
+        for (k = 0; k < 12; k++)
+            uj[u].joint[k] = k < m ? set[k] : UINT32_MAX;
+        uj[u].count = m;
+        uj[u].unit  = u;
+    }
+    qsort(uj, units, sizeof(UnitJoints), by_joints);
+    setStart = xalloc(((size_t)units + 2) * 4);
+    for (u = 0; u < units; u++)
+        if (!u || memcmp(uj[u].joint, uj[u - 1].joint, sizeof(uj[u].joint)))
+            setStart[setCount++] = u;
+    setStart[setCount] = units;
+    setDone = xalloc(((size_t)setCount + 1) * 4);
+    chosen  = xalloc(((size_t)units + 1) * 3 * 4);
+
+    for (left = setCount; left; ) {
+        uint32_t picked = 0;
+
+        part++;
+        meshJointCount = 0;
+        for (;;) {
+            uint32_t best = UINT32_MAX, bestNew = 0, s;
+
+            for (s = 0; s < setCount; s++) {
+                uint32_t fresh = 0;
+                if (setDone[s])
+                    continue;
+                for (k = 0; k < uj[setStart[s]].count; k++)
+                    fresh += mark[uj[setStart[s]].joint[k]] != part;
+                if (meshJointCount + fresh > PVKL_MAX_MESH_JOINTS)
+                    continue;
+                if (best == UINT32_MAX || fresh < bestNew ||
+                    (fresh == bestNew && setStart[s + 1] - setStart[s] > setStart[best + 1] - setStart[best])) {
+                    best = s;
+                    bestNew = fresh;
+                }
+            }
+            if (best == UINT32_MAX)
+                break;
+            setDone[best] = 1;
+            left--;
+            for (k = 0; k < uj[setStart[best]].count; k++) {
+                uint32_t j = uj[setStart[best]].joint[k];
+                if (mark[j] != part) {
+                    mark[j] = part;
+                    slot[j] = meshJointCount;
+                    meshJoints[meshJointCount++] = j;
+                }
+            }
+            for (u = setStart[best]; u < setStart[best + 1]; u++)
+                for (c = 0; c < unit; c++)
+                    chosen[picked++] = vertex[uj[u].unit * unit + c];
+        }
+        if (!meshJointCount)
+            meshJoints[meshJointCount++] = 0;
+
+        /* The group's vertices name their joints by place in the group's list; a joint of weight 0 names entry 0. */
+        for (i = 0; i < picked; i++) {
+            uint32_t v = chosen[i];
+            for (c = 0; c < 4; c++) {
+                uint32_t j = (uint32_t)original[(size_t)v * 4 + c];
+                int used = !source[PVKL_ATTRIBUTE_WEIGHTS] || source[PVKL_ATTRIBUTE_WEIGHTS][(size_t)v * 4 + c] > 0.0f;
+                joints[(size_t)v * 4 + c] = used && mark[j] == part ? (float)slot[j] : 0.0f;
+            }
+        }
+        source[PVKL_ATTRIBUTE_JOINTS] = joints;
+        meshRoughness = mean;
+        if (indices || !corners) {
+            emit_geometry(g, list, unit, mode, source, chosen, picked, n, lo, hi, roughnessFactor);
+        } else {
+            uint32_t step = 65536 - 65536 % unit, at;
+            for (at = 0; at < picked; at += step)
+                emit_mesh(g, list, source, chosen + at, picked - at < step ? picked - at : step, NULL, 0, lo, hi);
+        }
+        source[PVKL_ATTRIBUTE_JOINTS] = original;
+    }
+    meshJointCount = 0;
+    free(joints); free(vertex); free(slot); free(mark); free(uj); free(setStart); free(setDone); free(chosen);
+}
+
 static Geometry *get_geometry(const cgltf_data *data, const cgltf_primitive *prim, uint32_t jointCount)
 {
     static const struct { PvkPrimitiveTopology topology; uint32_t corners; } modes[] = {
@@ -1601,79 +1857,10 @@ static Geometry *get_geometry(const cgltf_data *data, const cgltf_primitive *pri
             sum += vm[i * 3 + 1];
         meshRoughness = roughnessFactor * (vm && n ? (float)(sum / n) : 1.0f);
     }
-    if (indices && topology == PVK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST) {
-        const float *vm = source[PVKL_ATTRIBUTE_MATERIAL];
-        uint32_t bands = vm ? ROUGHNESS_BANDS : 1, band, *part = xalloc(((size_t)indexCount + 3) * 4);
-        float *smooth = xalloc((size_t)n * sizeof(float)), *sums = xalloc((size_t)n * sizeof(float));
-        uint32_t *counts = xalloc((size_t)n * 4), round;
-
-        /* The bands follow the roughness averaged over neighbors, so few strips are cut. */
-        for (i = 0; vm && i < n; i++)
-            smooth[i] = vm[i * 3 + 1];
-        for (round = 0; vm && round < ROUGHNESS_ROUNDS; round++) {
-            memset(sums, 0, (size_t)n * sizeof(float));
-            memset(counts, 0, (size_t)n * 4);
-            for (i = 0; i + 2 < indexCount; i += 3) {
-                float r = (smooth[indices[i]] + smooth[indices[i + 1]] + smooth[indices[i + 2]]) / 3.0f;
-                int c3;
-                for (c3 = 0; c3 < 3; c3++) {
-                    sums[indices[i + c3]] += r;
-                    counts[indices[i + c3]]++;
-                }
-            }
-            for (i = 0; i < n; i++)
-                if (counts[i])
-                    smooth[i] = sums[i] / (float)counts[i];
-        }
-
-        for (band = 0; band < bands; band++) {
-            uint32_t count = 0, stripCount, *strip;
-            double sum = 0.0;
-
-            for (i = 0; i + 2 < indexCount; i += 3) {
-                float r = vm ? roughnessFactor * (vm[indices[i] * 3 + 1] + vm[indices[i + 1] * 3 + 1] + vm[indices[i + 2] * 3 + 1]) / 3.0f
-                             : meshRoughness;
-                float s = vm ? roughnessFactor * (smooth[indices[i]] + smooth[indices[i + 1]] + smooth[indices[i + 2]]) / 3.0f : r;
-                uint32_t b = (uint32_t)(s * (float)bands);
-
-                if ((b < bands ? b : bands - 1) != band)
-                    continue;
-                memcpy(part + count, indices + i, 3 * 4);
-                count += 3;
-                sum += r;
-            }
-            if (!count)
-                continue;
-            meshRoughness = (float)(sum / (count / 3));
-            strip = stripify(part, count, &stripCount);
-            if (stripCount)
-                emit_near(g, PVK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, 0, source, strip, stripCount, n, lo, hi, 1);
-            free(strip);
-        }
-        free(part); free(smooth); free(sums); free(counts);
-    } else if (indices && topology != PVK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) {
-        emit_near(g, topology, corners, source, indices, indexCount, n, lo, hi, 0);
-    } else if (n <= 65536) {
-        uint16_t *small = xalloc((size_t)indexCount * 2);
-        for (i = 0; i < indexCount; i++)
-            small[i] = (uint16_t)indices[i];
-        emit_mesh(g, topology, source, NULL, n, small, indexCount, lo, hi);
-        free(small);
-    } else if (!corners || indices) {
-        die("a primitive of mode %d has %u vertices; only triangles, lines and points are split at 65536", (int)prim->type, (unsigned)n);
-    } else {
-        /* Without indices: meshes of 65535 or 65536 vertices, whole triangles, lines or points each. */
-        uint32_t step = 65536 - 65536 % corners, at;
-        uint32_t *remap = xalloc(65536 * 4);
-
-        for (at = 0; at < n - n % corners; at += step) {
-            uint32_t count = n - n % corners - at < step ? n - n % corners - at : step;
-            for (i = 0; i < count; i++)
-                remap[i] = at + i;
-            emit_mesh(g, topology, source, remap, count, NULL, 0, lo, hi);
-        }
-        free(remap);
-    }
+    if (source[PVKL_ATTRIBUTE_JOINTS] && jointCount)
+        emit_skinned(g, topology, corners, (int)prim->type, source, indices, indexCount, n, lo, hi, roughnessFactor, jointCount);
+    else
+        emit_geometry(g, topology, corners, (int)prim->type, source, indices, indexCount, n, lo, hi, roughnessFactor);
     for (a = 0; a < PVKL_MAX_MESH_ATTRIBUTES; a++)
         free(source[a]);
     free(indices);
@@ -1783,6 +1970,7 @@ int main(int argc, char **argv)
     cgltf_data *data = NULL;
     PvklModelHeader header;
     PvklMesh *meshes = NULL;
+    uint32_t (*meshJointLists)[PVKL_MAX_MESH_JOINTS] = NULL;
     Buf head = { 0 }, clipData = { 0 };
     uint32_t meshCount = 0, i, at;
     cgltf_size k, j;
@@ -1861,12 +2049,6 @@ int main(int argc, char **argv)
     if (nodesPlaced != data->nodes_count)
         die("the nodes of %s do not form trees", input);
 
-    for (k = 0; k < data->skins_count; k++)
-        if (data->skins[k].joints_count * 64 > PVK_MAX_UNIFORM_BYTES)
-            die("skin %u has %u joints; the joint matrices of a skin go to VU1 in one uniform buffer of %u bytes, %u matrices",
-                (unsigned)k, (unsigned)data->skins[k].joints_count, (unsigned)PVK_MAX_UNIFORM_BYTES,
-                (unsigned)(PVK_MAX_UNIFORM_BYTES / 64));
-
     /* Meshes: each node's primitives. */
     for (k = 0; k < data->nodes_count; k++) {
         const cgltf_node *node = &data->nodes[k];
@@ -1878,11 +2060,14 @@ int main(int argc, char **argv)
             const Geometry *g = get_geometry(data, prim, node->skin ? (uint32_t)node->skin->joints_count : 0);
 
             meshes = realloc(meshes, (meshCount + g->meshCount) * sizeof(PvklMesh));
-            if (!meshes)
+            meshJointLists = realloc(meshJointLists, (meshCount + g->meshCount) * sizeof(*meshJointLists));
+            if (!meshes || !meshJointLists)
                 die("out of memory");
             for (i = 0; i < g->meshCount; i++) {
-                PvklMesh *m = &meshes[meshCount++];
+                PvklMesh *m = &meshes[meshCount];
+                memcpy(meshJointLists[meshCount++], g->joints[i], sizeof(*meshJointLists));
                 *m = g->meshes[i];
+                m->jointCount = node->skin ? m->jointCount : 0;
                 m->node     = nodeOrder[k];
                 m->skin     = node->skin ? (uint32_t)(node->skin - data->skins) : PVKL_NONE;
                 m->material = prim->material ? (uint32_t)(prim->material - data->materials)
@@ -1901,6 +2086,11 @@ int main(int argc, char **argv)
     buf_reserve(&head, sizeof(header));
     header.meshCount  = meshCount;
     header.meshOffset = buf_add(&head, meshes, meshCount * sizeof(PvklMesh));
+    for (i = 0; i < meshCount; i++)
+        if (meshes[i].jointCount) {
+            uint32_t list = buf_add(&head, meshJointLists[i], meshes[i].jointCount * 4);
+            ((PvklMesh *)(head.p + header.meshOffset))[i].jointsOffset = list;
+        }
 
     header.materialCount  = (uint32_t)data->materials_count + (uint32_t)defaultUsed;
     header.materialOffset = (uint32_t)head.n;

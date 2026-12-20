@@ -5065,8 +5065,10 @@ static void emit_body_op(FILE *f, const IdInfo *ids, const Shader *sh, const Bod
                 emit_u(f, &c, mn("itof0", 0, fm), "VF%02d,VF%02d", d, a);
                 a = d;
             }
+            if (a != d)  /* the index reaches d before the clamp, which a pipeline without robustBufferAccess NOPs */
+                emit_l(f, &c, mn("move", 0, fm), "VF%02d,VF%02d", d, a);
             fprintf(f, "%s_Clamp%d:\n", g_sym, g_clamps++);
-            emit_u(f, &c, mn("maxx", 0, fm), "VF%02d,VF%02d,VF00x", d, a);
+            emit_u(f, &c, mn("maxx", 0, fm), "VF%02d,VF%02d,VF00x", d, d);
             emit_loi(f, &c, b->dynLast);
             emit_u(f, &c, mn("minii", 0, fm), "VF%02d,VF%02d,I", d, d);
             emit_u(f, &c, mn("ftoi0", 0, fm), "VF%02d,VF%02d", d, d);
