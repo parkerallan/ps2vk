@@ -4721,6 +4721,78 @@ void pvklBlendPoses(const PvklModel *model, const PvklNodePose *a, const PvklNod
                     float (*worldMatrices)[16]);
 
 /**
+ * @brief One layer of pvklApplyLayers(): a pose and the share of the pose each node takes.
+ *
+ * The share node n takes is mask[n] times @c weight, each brought to 0 to
+ * 1: below 0 is taken as 0, above 1 as 1, and a NaN or an infinity as 0.
+ * A share of 0 leaves the node as the layers before left it, 1 replaces
+ * the node with the layer's, and a share between blends the node toward
+ * the layer's by that share. pvklSetLayerMask() writes a mask by node
+ * name.
+ */
+typedef struct PvklAnimationLayer {
+    const PvklNodePose *pose;   /**< PvklModel::nodeCount elements: the layer's pose, such as the nodes a pvklPlayerUpdate() of the layer's own player writes. */
+    const float        *mask;   /**< PvklModel::nodeCount elements: the share of the layer node n takes, 0 to 1. */
+    float               weight; /**< 0 to 1: multiplies every element of @c mask, so the whole layer fades in or out. */
+} PvklAnimationLayer;
+
+/**
+ * @brief Writes a base pose with layers over it, in order, and the world matrices of the result.
+ *
+ * @p nodes starts as @p base. Each layer of @p layers, first to last,
+ * then moves each node toward the layer's node by the node's share, see
+ * PvklAnimationLayer: translation and scale by the share, rotation along
+ * the shorter arc at unit length. A later layer works on what the earlier
+ * layers wrote, so where two masks overlap the later layer is on top. The
+ * world matrices are worked out from the result, as pvklSampleAnimation()
+ * works them out.
+ *
+ * Each layer has a player of its own, so a layer keeps its own clip, time,
+ * looping and fades; the application updates every player with
+ * pvklPlayerUpdate(), each with its own @c nodes and @c worldMatrices,
+ * before the call.
+ *
+ * @p nodes may be @p base, but not the PvklAnimationLayer::pose of a layer.
+ * The function allocates no memory.
+ *
+ * @param model      A model read by pvklLoadModel().
+ * @param base       PvklModel::nodeCount elements: the pose under every layer.
+ * @param layers     @p layerCount layers, in order; may be NULL when @p layerCount is 0.
+ * @param layerCount Layers in @p layers; 0 writes @p base as it is.
+ * @param[out] nodes PvklModel::nodeCount elements: the result.
+ * @param[out] worldMatrices PvklModel::nodeCount matrices, 16-byte aligned, see pvklSampleAnimation(); may not overlap @p base, a layer's pose or @p nodes.
+ *
+ * A NULL argument, a layer with a NULL PvklAnimationLayer::pose or
+ * PvklAnimationLayer::mask, or @p nodes that is a layer's pose writes
+ * nothing; the reason is printed.
+ */
+void pvklApplyLayers(const PvklModel *model, const PvklNodePose *base, const PvklAnimationLayer *layers, uint32_t layerCount,
+                     PvklNodePose *nodes, float (*worldMatrices)[16]);
+
+/**
+ * @brief Writes one share into a layer's mask for a node and every node under the node, found by the node's glTF name.
+ *
+ * The node is the first of PvklModel::nodes whose PvklNode::name equals
+ * @p nodeName. mask[n] is set to @p weight for that node and for each
+ * node whose parent chain reaches that node; every other element of
+ * @p mask keeps its value. So a mask cleared to 0 and set from the neck
+ * covers the neck and the head, and a second call can lower a part, such
+ * as a hand, to another share.
+ *
+ * @p weight below 0 is taken as 0, above 1 as 1, and a NaN or an infinity
+ * as 0.
+ *
+ * @param model    A model read by pvklLoadModel().
+ * @param nodeName The glTF name of the node; an empty name names no node.
+ * @param weight   0 to 1: the share the nodes take.
+ * @param[in,out] mask PvklModel::nodeCount elements, see PvklAnimationLayer::mask.
+ * @return PVK_SUCCESS, or PVK_ERROR_VALIDATION_FAILED for a NULL argument
+ *         or a name no node has, which leaves @p mask unchanged; the
+ *         reason is printed.
+ */
+PvkResult pvklSetLayerMask(const PvklModel *model, const char *nodeName, float weight, float *mask);
+
+/**
  * @brief Writes the joint matrices of a skinned mesh into mapped uniform buffer memory: each joint's world matrix after the joint's inverse bind matrix.
  *
  * Matrix p is the joint matrix of the joint a PVKL_ATTRIBUTE_JOINTS value

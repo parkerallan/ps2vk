@@ -145,7 +145,7 @@ Declared in `ps2vk.h`, implemented in `src/ps2vk_lib.c`. The Vulkan column names
 | ✓ | Animation player: play, pause, stop, seek, speed and looping per model | None | `PvklAnimationPlayer`, `pvklPlayerUpdate` | Keeps each model's clip and time on the EE and advances the time by the frame's elapsed time |
 | ✓ | Switch and crossfade: change clips without the model snapping, such as walk to run | None | `pvklPlayerCrossfade` | Blends the old pose into the new one over a set time on the EE |
 | ✓ | Speed blending: mix two clips by a value, such as walk and run by the player's speed | None | `pvklBlendPoses` | Weighted blend of two sampled poses on the EE, per joint |
-| | Layers with joint masks: one clip on some joints and another on the rest, such as swinging a weapon while walking | None | `PvklAnimationLayer` | Each layer samples its clip and writes only the joints in its mask, in order on the EE |
+| ✓ | Layers with joint masks: one clip on some joints and another on the rest, such as swinging a weapon while walking | None | `PvklAnimationLayer` | Each layer samples its clip and writes only the joints in its mask, in order on the EE |
 | | Attachment points: a joint's matrix this frame, to place a sword in a hand | None | `pvklGetJointMatrix` | Reads the joint's world matrix from the final pose, in `math3d`'s layout |
 | | Events: callbacks at marked times in a clip, such as footstep sounds | None | `pvklPlayerUpdate` callback | The player checks which marked times the frame's time step crossed and calls back for each |
 | | Root motion: move the model by the movement baked into a clip, so feet don't slide | None | `pvklPlayerRootMotion` | Takes the root joint's movement out of the pose each frame and returns that movement for the app to apply |

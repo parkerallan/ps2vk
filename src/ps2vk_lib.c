@@ -1097,6 +1097,78 @@ void pvklBlendPoses(const PvklModel *model, const PvklNodePose *a, const PvklNod
     world_matrices(model, nodes, worldMatrices);
 }
 
+/* A share brought to 0 to 1; a NaN or an infinity is 0, as the EE FPU compares their bits as numbers. */
+static float share(float f)
+{
+    return !is_finite(f) || f < 0.0f ? 0.0f : f > 1.0f ? 1.0f : f;
+}
+
+void pvklApplyLayers(const PvklModel *model, const PvklNodePose *base, const PvklAnimationLayer *layers, uint32_t layerCount,
+                     PvklNodePose *nodes, float (*worldMatrices)[16])
+{
+    uint32_t l, i;
+
+    if (!model || !model->nodes || !base || (layerCount && !layers) || !nodes || !worldMatrices) {
+        pvk_error("pvklApplyLayers: model, base, nodes and worldMatrices must not be NULL, nor layers with a layerCount above 0\n");
+        return;
+    }
+    for (l = 0; l < layerCount; l++) {
+        if (!layers[l].pose || !layers[l].mask) {
+            pvk_error("pvklApplyLayers: layer %u has a NULL pose or mask\n", (unsigned)l);
+            return;
+        }
+        if (layers[l].pose == nodes) {
+            pvk_error("pvklApplyLayers: nodes is the pose of layer %u\n", (unsigned)l);
+            return;
+        }
+    }
+    if (nodes != base)
+        memmove(nodes, base, model->nodeCount * sizeof(PvklNodePose));
+    for (l = 0; l < layerCount; l++) {
+        float weight = share(layers[l].weight);
+
+        for (i = 0; weight > 0.0f && i < model->nodeCount; i++) {
+            float f = share(layers[l].mask[i]) * weight;
+
+            if (f == 1.0f)                                  /* the layer's node as it is, no renormalizing */
+                nodes[i] = layers[l].pose[i];
+            else if (f > 0.0f) {
+                blend(nodes[i].translation, nodes[i].translation, layers[l].pose[i].translation, f, 3);
+                blend(nodes[i].rotation, nodes[i].rotation, layers[l].pose[i].rotation, f, 4);
+                blend(nodes[i].scale, nodes[i].scale, layers[l].pose[i].scale, f, 3);
+            }
+        }
+    }
+    world_matrices(model, nodes, worldMatrices);
+}
+
+PvkResult pvklSetLayerMask(const PvklModel *model, const char *nodeName, float weight, float *mask)
+{
+    uint32_t top, i, n;
+
+    if (!model || !model->nodes || !nodeName || !mask) {
+        pvk_error("pvklSetLayerMask: model, nodeName and mask must not be NULL\n");
+        return PVK_ERROR_VALIDATION_FAILED;
+    }
+    for (top = 0; nodeName[0] && top < model->nodeCount; top++)
+        if (!strcmp(model->nodes[top].name, nodeName))
+            break;
+    if (!nodeName[0] || top == model->nodeCount) {
+        pvk_error("pvklSetLayerMask: the model has no node named \"%s\"\n", nodeName);
+        return PVK_ERROR_VALIDATION_FAILED;
+    }
+    weight = share(weight);
+    mask[top] = weight;
+    /* A parent comes before its children, so the nodes under top follow top. */
+    for (i = top + 1; i < model->nodeCount; i++) {
+        for (n = model->nodes[i].parent; n != PVKL_NONE && n > top; n = model->nodes[n].parent)
+            ;
+        if (n == top)
+            mask[i] = weight;
+    }
+    return PVK_SUCCESS;
+}
+
 void pvklWriteSkinMatrices(const PvklModel *model, const PvklMesh *mesh, const float (*worldMatrices)[16], void *data)
 {
     const PvklSkin *skin;
